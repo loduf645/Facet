@@ -3,7 +3,7 @@
 Aplikasi modeling 3D untuk Android (ala Blender, versi ringan): mesh engine, texture engine, sculpt, animasi keyframe, impor/ekspor banyak format, dan **server MCP** supaya AI agent bisa ikut membangun model yang sama secara langsung.
 
 - Stack: TypeScript, Three.js, Capacitor 9 (Android), Cloudflare Workers + Durable Objects.
-- Dokumen: [`docs/PRD.md`](docs/PRD.md) (lengkap) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MCP.md`](docs/MCP.md) · [`docs/RELEASE.md`](docs/RELEASE.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/DEV-GUIDE.md`](docs/DEV-GUIDE.md)
+- Dokumen: [`docs/PRD.md`](docs/PRD.md) (lengkap) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MCP.md`](docs/MCP.md) · [`docs/SELF-HOST.md`](docs/SELF-HOST.md) (tutorial server MCP gratis) · [`docs/RELEASE.md`](docs/RELEASE.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/DEV-GUIDE.md`](docs/DEV-GUIDE.md)
 
 ## Struktur
 
