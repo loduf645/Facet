@@ -1,6 +1,8 @@
 name: Android release
 
-# Jalankan manual (Actions > Android release > Run workflow) atau dengan tag v*.
+# Jalankan manual saja (Actions > Android release > Run workflow).
+# Repo publik tidak memegang secret keystore, jadi tag TIDAK memicu build
+# rilis di sini; APK resmi dibangun di repo privat lalu diunggah manual.
 on:
   workflow_dispatch:
     inputs:
@@ -12,8 +14,6 @@ on:
         description: "Upload AAB/APK + APK debug terpasang ke GitHub Release (prerelease)"
         type: boolean
         default: false
-  push:
-    tags: ["v*"]
 
 # contents: write hanya dipakai step "Upload to GitHub Release" (gh release);
 # step itu sendiri hanya jalan bila input upload_release dicentang.
