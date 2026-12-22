@@ -1,0 +1,21 @@
+{
+  "name": "@facet/mask",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet mask engine: procedural per-vertex weights (gradient, sphere, facing, soften) to limit sculpt and deform edits. Nothing is stored in the document.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

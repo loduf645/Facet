@@ -1,0 +1,21 @@
+{
+  "name": "@facet/repair",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet repair engine: consistent winding and outward normals, degenerate/duplicate face removal, small hole filling, loose vertex cleanup. No DOM dependencies.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

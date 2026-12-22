@@ -1,0 +1,21 @@
+{
+  "name": "@facet/deform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet deform engine: bend, twist and taper a mesh along an axis. Deterministic, no DOM dependencies.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

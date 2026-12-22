@@ -1,0 +1,21 @@
+{
+  "name": "@facet/texture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet texture engine: layered paint canvas, brush strokes with undo patches, UV unwrapping.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

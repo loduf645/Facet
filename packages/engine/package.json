@@ -1,0 +1,30 @@
+{
+  "name": "@facet/engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet document engine: scene model, deterministic command execution, undo/redo, .facet serialization.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/anim": "workspace:*",
+    "@facet/core": "workspace:*",
+    "@facet/decimate": "workspace:*",
+    "@facet/deform": "workspace:*",
+    "@facet/io": "workspace:*",
+    "@facet/mask": "workspace:*",
+    "@facet/protocol": "workspace:*",
+    "@facet/repair": "workspace:*",
+    "@facet/sculpt": "workspace:*",
+    "@facet/texture": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

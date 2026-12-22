@@ -1,0 +1,30 @@
+{
+  "name": "facet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Facet \u2014 a mobile 3D modeling app (mesh, texture, sculpt) for Android, with an MCP bridge for AI agents.",
+  "license": "MIT",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "build": "pnpm -r --if-present build",
+    "dev:app": "pnpm --filter @facet/mobile dev",
+    "dev:mcp": "pnpm --filter @facet/mcp-worker dev",
+    "android:sync": "pnpm --filter @facet/mobile android:sync"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd",
+      "sharp"
+    ]
+  }
+}

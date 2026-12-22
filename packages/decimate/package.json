@@ -1,0 +1,21 @@
+{
+  "name": "@facet/decimate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet decimate engine: reduce a polygon mesh to a triangle budget (LODs, Roblox/mobile limits) with quadric vertex clustering. No DOM dependencies.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@facet/io",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Facet IO engine: import/export OBJ, STL, GLB/glTF and Roblox .rbxm.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@facet/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@facet/texture": "workspace:*",
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

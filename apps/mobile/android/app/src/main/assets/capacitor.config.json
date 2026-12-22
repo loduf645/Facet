@@ -1,0 +1,9 @@
+{
+	"appId": "app.facet.modeler",
+	"appName": "Facet",
+	"webDir": "dist",
+	"android": {
+		"allowMixedContent": false
+	},
+	"backgroundColor": "#14161a"
+}
