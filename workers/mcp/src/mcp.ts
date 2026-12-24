@@ -8,7 +8,7 @@ import { commandFromToolCall, isReadTool, readToolSchemas, splitIdempotencyKey, 
  * This file is runtime-agnostic so it can be unit tested without Workers.
  */
 
-export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.1.0" };
+export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.1.1" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_EXPORT_CHARS = 1_500_000;
 

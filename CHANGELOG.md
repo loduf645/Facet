@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.1
+
+- Perbaikan guide onboarding Facy: viewport tidak lagi kosong selama guide
+  berjalan (guide tidak lagi menahan render; sebelumnya model bisa hilang
+  sampai kamera digerakkan, terutama sesudah rotasi atau baru menambah
+  objek). Restart guide di scene yang sudah berisi tidak lagi memaksa
+  menambah objek, langkah yang kondisinya sudah terpenuhi tidak lagi
+  terlewat sendiri, dan ganti seleksi tidak lagi menyelesaikan langkah
+  Material. Kartu guide tidak lagi menutupi sheet Add/Material (menyusut
+  jadi bar ramping), lebih ramping di portrait, transisi langkah tidak
+  lagi ghosting, dan tombol "Open Settings" menjadi "Open AI agent".
+  Guide install pertama kini mulai sesudah UI dan scene selesai dimuat.
+
 ## 1.1.0
 
 - Menu More dapat **Mirror…** (salinan / salinan hidup mengikuti edit /

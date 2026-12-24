@@ -5,6 +5,7 @@ import { loadStoredSession, setViewHandler, SyncClient } from "./sync";
 import { loadProjectName, project, readAutosave, setProjectName, writeAutosave } from "./files";
 import { createHooks } from "./tools";
 import { initUi } from "./ui";
+import { startGuideIfNeeded } from "./guide";
 import { Viewport } from "./viewport";
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
@@ -62,6 +63,8 @@ void (async () => {
       console.warn("autosave could not be restored", e);
     }
   }
+  // First-install guide starts only now: UI rendered, scene restored.
+  startGuideIfNeeded();
   const session = loadStoredSession();
   if (session) {
     app.sync = new SyncClient(session);

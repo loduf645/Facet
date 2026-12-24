@@ -75,9 +75,9 @@ akun Cloudflare-mu sendiri; setelah itu ia bekerja sendiri tanpa dirawat.
 
 ## Status
 
-Rilis stabil 1.0.0 (lihat `CHANGELOG.md`). Terverifikasi live di
+Rilis stabil 1.1.1 (lihat `CHANGELOG.md`). Terverifikasi live di
 perangkat asli:
 80 tool MCP (Boolean, edge bevel, grup, layer texture + impor gambar),
 guide onboarding, save/open/export langsung ke `Documents/Facet`,
 ekspor Roblox sekali-import (OBJ vertex colour + skala stud), `.rbxm`
-di Roblox Studio. Unit test 500 hijau.
+di Roblox Studio. Unit test 556 hijau.

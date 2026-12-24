@@ -12,7 +12,9 @@ const MASCOT: Record<string, string> = {
 };
 
 interface GuideOptions {
-  onOpenSettings: () => void;
+  onOpenAiAgent: () => void;
+  /** Put the app in a state the guide steps assume (Object mode, UI visible). */
+  prepare: () => void;
   getObjectCount: () => number;
   hasSelection: () => boolean;
   isMoveOn: () => boolean;
@@ -26,7 +28,7 @@ interface Step {
   text: string;
   nextLabel?: string;
   auto?: "added" | "camera" | "selected" | "material";
-  settings?: boolean;
+  aiAgent?: boolean;
   target?: string; // aria-label or visible text of the button to spotlight
 }
 
@@ -39,15 +41,54 @@ const STEPS: Step[] = [
   { mascot: "celebrate", target: "Material", auto: "material", text: "Tap Material and pick a colour. That's your model, your style." },
   { mascot: "wand", text: "The mode tabs switch what you're doing: shape it, sculpt it, paint it, or animate it. Explore one at a time — there's no wrong order." },
   { mascot: "thumbs", text: "Your work saves itself. When you're ready, export it from the menu — OBJ for Roblox, glTF for almost everything else." },
-  { mascot: "wand", text: "Have an AI agent? Connect it through MCP in Settings and it can build alongside you. Totally optional — Facet works great by hand, too.", settings: true, nextLabel: "Done" },
+  { mascot: "wand", text: "Have an AI agent? Connect it through MCP from the menu (AI agent) and it can build alongside you. Totally optional — Facet works great by hand, too.", aiAgent: true, nextLabel: "Done" },
   { mascot: "celebrate", text: "That's it — you're a 3D modeller now. Replay this guide anytime from the menu.", nextLabel: "Start creating" },
 ];
 
-import { setOverlayOpen } from "./render-gate";
+export interface GuideAutoState {
+  objectCount: number;
+  hasSelection: boolean;
+  /** "<selectedObjectId>|<material signature>"; empty id when nothing selected. */
+  materialSignature: string;
+}
+
+type GuideAuto = NonNullable<Step["auto"]>;
+
+/** Auto-advance only for a task the user still has to do. A condition that was
+ * already true when the step started (scene already has objects, model
+ * already selected) must not skip the step by itself. */
+export function guideAutoEnabled(auto: GuideAuto, start: GuideAutoState): boolean {
+  if (auto === "added") return start.objectCount === 0;
+  if (auto === "selected") return !start.hasSelection;
+  return true;
+}
+
+export function guideAutoDone(auto: GuideAuto, start: GuideAutoState, current: GuideAutoState, elapsedMs: number): boolean {
+  if (!guideAutoEnabled(auto, start)) return false;
+  if (auto === "added") return current.objectCount > start.objectCount;
+  if (auto === "selected") return current.hasSelection && elapsedMs > 2500;
+  if (auto === "material") {
+    const startId = start.materialSignature.split("|")[0];
+    const currentId = current.materialSignature.split("|")[0];
+    // Only a material change on the same object counts; switching the
+    // selection to another object must not complete the step.
+    return startId !== "" && startId === currentId && current.materialSignature !== start.materialSignature;
+  }
+  return elapsedMs > 1800; // camera
+}
 
 const DONE_KEY = "facet.guideDone";
 let options: GuideOptions | null = null;
 let card: HTMLElement | null = null;
+interface CardParts {
+  img: HTMLImageElement;
+  text: HTMLElement;
+  progress: HTMLElement;
+  open: HTMLButtonElement;
+  next: HTMLButtonElement;
+  skip: HTMLButtonElement;
+}
+let parts: CardParts | null = null;
 let cleanup: (() => void)[] = [];
 
 function injectStyle(): void {
@@ -57,11 +98,14 @@ function injectStyle(): void {
   style.textContent = `
     .guide-card { position: fixed; left: 12px; right: 84px;
       bottom: calc(148px + env(safe-area-inset-bottom, 0px)); z-index: 900;
-      max-width: 520px; display: flex; gap: 12px;
+      max-width: 460px; display: flex; gap: 12px;
       background: #141822; border: 1px solid rgba(255,255,255,.14);
-      border-radius: 16px; padding: 14px; color: #eef2f8;
-      box-shadow: 0 12px 32px rgba(0,0,0,.45); }
-    .guide-mascot { width: 84px; height: 84px; object-fit: contain; flex: none; align-self: center; }
+      border-radius: 16px; padding: 12px; color: #eef2f8;
+      box-shadow: 0 12px 32px rgba(0,0,0,.45);
+      contain: paint; isolation: isolate; transform: translateZ(0); }
+    .guide-card, .guide-card * { transition: none !important; animation: none; }
+    .guide-card .guide-spot { animation: none; }
+    .guide-mascot { width: 68px; height: 68px; object-fit: contain; flex: none; align-self: center; }
     .guide-body { flex: 1; min-width: 0; }
     .guide-text { margin: 2px 56px 10px 0; line-height: 1.45; font-size: 15px; }
     .guide-row { display: flex; align-items: center; gap: 10px; }
@@ -71,9 +115,28 @@ function injectStyle(): void {
     .guide-btn.secondary { background: rgba(255,255,255,.12); }
     .guide-skip { position: absolute; top: 6px; right: 6px; min-width: 44px; min-height: 44px;
       background: none; border: 0; color: #9fb0c3; font-size: 13px; cursor: pointer; }
-    .guide-card.compact { bottom: auto; top: calc(118px + env(safe-area-inset-top, 0px)); padding: 8px 12px; }
-    .guide-card.compact .guide-mascot { width: 44px; height: 44px; }
-    .guide-card.compact .guide-text { font-size: 13px; margin-bottom: 4px; }
+    .guide-card.compact { bottom: auto; top: calc(8px + env(safe-area-inset-top, 0px));
+      left: 8px; right: 8px; max-width: none; padding: 6px 10px; align-items: center; }
+    .guide-card.compact .guide-mascot { display: none; }
+    .guide-card.compact .guide-body { display: flex; align-items: center; gap: 10px; }
+    .guide-card.compact .guide-text { font-size: 13px; line-height: 1.35; margin: 0; flex: 1; }
+    .guide-card.compact .guide-progress { display: none; }
+    .guide-card.compact .guide-btn { min-height: 38px; padding: 0 14px; }
+    .guide-card.compact .guide-skip { position: static; min-height: 38px; }
+    @media (orientation: landscape) and (max-height: 500px) {
+      .guide-card { left: 10px; max-width: 420px; padding: 10px 12px;
+        bottom: calc(116px + env(safe-area-inset-bottom, 0px)); }
+      .guide-mascot { width: 56px; height: 56px; }
+      .guide-text { font-size: 13.5px; margin-bottom: 8px; }
+      .guide-btn { min-height: 40px; padding: 0 14px; }
+      .guide-skip { min-height: 40px; }
+    }
+    @media (orientation: portrait) {
+      .guide-card { left: 8px; right: 8px; max-width: none; padding: 10px;
+        bottom: calc(132px + env(safe-area-inset-bottom, 0px)); }
+      .guide-mascot { width: 52px; height: 52px; }
+      .guide-text { font-size: 14px; }
+    }
     .guide-spot { box-shadow: 0 0 0 3px rgba(13,17,23,.9), 0 0 0 6px #2ea6c8 !important; }
     @media (prefers-reduced-motion: no-preference) {
       .guide-spot { animation: guide-pulse 1.2s ease-in-out infinite; }
@@ -83,12 +146,12 @@ function injectStyle(): void {
 }
 
 function finish(): void {
-  setOverlayOpen("guide", false);
   document.body.classList.remove("guide-active");
   cleanup.forEach((fn) => fn());
   cleanup = [];
   card?.remove();
   card = null;
+  parts = null;
   try { localStorage.setItem(DONE_KEY, "1"); } catch { /* private mode */ }
 }
 
@@ -98,41 +161,67 @@ function showStep(index: number): void {
   cleanup = [];
   const step = STEPS[index];
   const enteredAt = Date.now();
-  const startCount = options.getObjectCount();
-  const startMaterial = options.materialSignature();
+  const start: GuideAutoState = {
+    objectCount: options.getObjectCount(),
+    hasSelection: options.hasSelection(),
+    materialSignature: options.materialSignature(),
+  };
+  let startMaterial = start.materialSignature;
 
-  setOverlayOpen("guide", true);
+  // The guide is non-modal and needs a live viewport: it must NOT hold the
+  // render pause. Holding it left the canvas blank (buffer cleared by
+  // resize/rotation, repaint withheld) until the user moved the camera.
+  // Sheets/dialogs still pause rendering while they are open.
   document.body.classList.add("guide-active");
-  // Reuse one card element across steps and swap its contents in place:
-  // removing/recreating the card let the compositor blend old+new text for a
-  // frame (ghosting/double Skip in recordings). No entrance/crossfade
-  // animation at all: step changes are instant swaps on an opaque,
-  // paint-contained card (overlap persisted with fade).
-  if (!card) {
+  // Reuse one card element AND its child nodes across steps, updating text
+  // and handlers in place: recreating nodes let the compositor blend old+new
+  // text for a frame (ghosting/double Skip in recordings).
+  if (!card || !parts) {
     card = document.createElement("div");
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-label", "Facet guide");
+    const img = document.createElement("img");
+    img.className = "guide-mascot";
+    img.alt = "";
+    const body = document.createElement("div");
+    body.className = "guide-body";
+    const text = document.createElement("p");
+    text.className = "guide-text";
+    text.setAttribute("aria-live", "polite");
+    const row = document.createElement("div");
+    row.className = "guide-row";
+    const progress = document.createElement("span");
+    progress.className = "guide-progress";
+    const open = document.createElement("button");
+    open.className = "guide-btn secondary";
+    open.textContent = "Open AI agent";
+    const next = document.createElement("button");
+    next.className = "guide-btn";
+    const skip = document.createElement("button");
+    skip.className = "guide-skip";
+    skip.textContent = "Skip";
+    skip.setAttribute("aria-label", "Skip guide");
+    row.append(progress, open, next);
+    body.append(text, row);
+    card.append(img, body, skip);
     document.body.append(card);
+    parts = { img, text, progress, open, next, skip };
   }
   card.className = "guide-card";
-  card.replaceChildren();
-
-  const img = document.createElement("img");
-  img.className = "guide-mascot";
-  img.alt = "";
-  img.src = MASCOT[step.mascot] ?? MASCOT.wave;
-
-  const body = document.createElement("div");
-  body.className = "guide-body";
-  const text = document.createElement("p");
-  text.className = "guide-text";
-  text.setAttribute("aria-live", "polite");
-  // Steps must describe the app as it actually is right now: a fresh Add is
+  parts.img.src = MASCOT[step.mascot] ?? MASCOT.wave;
+  // Steps must describe the app as it actually is right now: a scene that
+  // already has models must not be told to add another one, a fresh Add is
   // already selected, and Move is on by default (tapping it would turn it off).
   let stepText = step.text;
   let stepTarget = step.target;
-  if (step.auto === "selected" && options.hasSelection()) {
+  if (step.auto === "added" && start.objectCount > 0) {
+    stepText = "Your model is already here. Add is the + button whenever you want another shape.";
+  }
+  if (step.auto === "selected" && start.hasSelection) {
     stepText = "Your model is already selected — the dock below shows what you can do with it. Tap it anytime to select it again.";
+  }
+  if (step.auto === "material" && !start.hasSelection) {
+    stepText = "Tap your model to select it, then tap Material and pick a colour.";
   }
   if (step.target === "Move") {
     if (options.isMoveOn()) {
@@ -142,38 +231,16 @@ function showStep(index: number): void {
       stepText = "Tap Move to turn it on, then drag your model to move it. Undo is always there.";
     }
   }
-  text.textContent = stepText;
-
-  const row = document.createElement("div");
-  row.className = "guide-row";
-  const progress = document.createElement("span");
-  progress.className = "guide-progress";
-  progress.textContent = `${index + 1} / ${STEPS.length}`;
-  row.append(progress);
+  parts.text.textContent = stepText;
+  parts.progress.textContent = `${index + 1} / ${STEPS.length}`;
 
   let advanced = false;
   const advance = () => { if (advanced) return; advanced = true; index + 1 >= STEPS.length ? finish() : showStep(index + 1); };
-  if (step.settings) {
-    const open = document.createElement("button");
-    open.className = "guide-btn secondary";
-    open.textContent = "Open Settings";
-    open.onclick = () => { const fn = options?.onOpenSettings; finish(); fn?.(); };
-    row.append(open);
-  }
-  const next = document.createElement("button");
-  next.className = "guide-btn";
-  next.textContent = step.nextLabel ?? "Next";
-  next.onclick = advance;
-  row.append(next);
-
-  const skip = document.createElement("button");
-  skip.className = "guide-skip";
-  skip.textContent = "Skip";
-  skip.setAttribute("aria-label", "Skip guide");
-  skip.onclick = finish;
-
-  body.append(text, row);
-  card.append(img, body, skip);
+  parts.open.style.display = step.aiAgent ? "" : "none";
+  parts.open.onclick = () => { const fn = options?.onOpenAiAgent; finish(); fn?.(); };
+  parts.next.textContent = step.nextLabel ?? "Next";
+  parts.next.onclick = advance;
+  parts.skip.onclick = finish;
 
   const sheetRoot = document.getElementById("sheet-root");
   if (sheetRoot) {
@@ -198,29 +265,52 @@ function showStep(index: number): void {
   }
 
   if (step.auto === "camera") {
-    cleanup.push(options.cameraMoved(() => { if (Date.now() - enteredAt > 1800) advance(); }));
-  } else if (step.auto) {
+    cleanup.push(options.cameraMoved(() => {
+      if (guideAutoDone("camera", start, start, Date.now() - enteredAt)) advance();
+    }));
+  } else if (step.auto && guideAutoEnabled(step.auto, start)) {
+    const auto = step.auto;
     const timer = window.setInterval(() => {
       if (!options) return;
-      const done = step.auto === "added"
-        ? options.getObjectCount() > startCount
-        : step.auto === "material"
-          ? options.materialSignature() !== startMaterial
-          : options.hasSelection() && Date.now() - enteredAt > 2500;
-      if (done) advance();
+      const current: GuideAutoState = {
+        objectCount: options.getObjectCount(),
+        hasSelection: options.hasSelection(),
+        materialSignature: options.materialSignature(),
+      };
+      // Material step entered with nothing selected: the first selection
+      // becomes the baseline instead of completing the step.
+      if (auto === "material" && startMaterial.split("|")[0] === "" && current.materialSignature.split("|")[0] !== "") {
+        startMaterial = current.materialSignature;
+        start.materialSignature = startMaterial;
+        return;
+      }
+      if (guideAutoDone(auto, start, current, Date.now() - enteredAt)) advance();
     }, 400);
     cleanup.push(() => window.clearInterval(timer));
   }
 }
 
+let mascotsPreloaded = false;
+
 export function startGuide(): void {
   if (!options) return;
+  if (!mascotsPreloaded) {
+    mascotsPreloaded = true;
+    for (const src of Object.values(MASCOT)) { const img = new Image(); img.src = src; }
+  }
+  options.prepare();
   injectStyle();
   showStep(0);
 }
 
+/** Registers the guide without starting it. Auto-start is deferred to
+ * startGuideIfNeeded so the first step reads the restored scene and a
+ * fully rendered UI, not the empty boot state. */
 export function initGuide(opts: GuideOptions): void {
   options = opts;
+}
+
+export function startGuideIfNeeded(): void {
   let done = false;
   try { done = localStorage.getItem(DONE_KEY) === "1"; } catch { /* ignore */ }
   if (!done) startGuide();

@@ -3,14 +3,16 @@
  *
  * Sheet scrolling still ghosted after layer isolation : the
  * WebGL canvas repainting behind a translucent backdrop is the remaining
- * suspect. While any overlay (sheet / dialog / guide) is open the
- * viewport loop skips rendering, so the canvas is a static layer and
- * nothing blends with scrolling DOM text. Dirty state is kept, so the
- * first frame after the overlay closes is fresh.
+ * suspect. While a sheet or dialog is open the viewport loop skips
+ * rendering, so the canvas is a static layer and nothing blends with
+ * scrolling DOM text. Dirty state is kept, so the first frame after the
+ * overlay closes is fresh.
  *
- * The guide is not modal — its camera step needs a live canvas — so an
- * active canvas interaction (pointer down / wheel) temporarily overrides
- * the pause; idle guide time stays static.
+ * The onboarding guide must never hold this pause: it is non-modal and
+ * needs a live viewport. When it did, the canvas went blank (drawing
+ * buffer cleared by resize/rotation, repaint withheld) until the user
+ * moved the camera. An active canvas interaction (pointer down / wheel)
+ * also overrides the pause.
  */
 const holders = new Set<string>();
 let interacting = false;

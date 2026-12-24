@@ -1,6 +1,6 @@
 {
   "name": "@facet/deform",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Facet deform engine: bend, twist and taper a mesh along an axis. Deterministic, no DOM dependencies.",

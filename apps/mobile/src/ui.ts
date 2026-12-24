@@ -1390,14 +1390,24 @@ export function initUi(vp: Viewport): void {
   initToasts();
   initHud(vp);
   initGuide({
-    onOpenSettings: syncSheet,
+    onOpenAiAgent: syncSheet,
+    prepare: () => {
+      if (app.mode !== "object") setMode("object");
+      if (document.body.classList.contains("ui-hidden")) {
+        document.body.classList.remove("ui-hidden");
+        const hideBtn = document.querySelector(".hide-ui-btn");
+        hideBtn?.setAttribute("aria-label", "Hide interface");
+        hideBtn?.setAttribute("aria-pressed", "false");
+      }
+    },
     getObjectCount: () => app.doc.objects.size,
     hasSelection: () => !!selectedObject(),
     isMoveOn: () => app.moveTool,
     materialSignature: () => {
       const o = selectedObject();
       const m = o?.slots.map((s) => (s ? app.doc.materials.get(s) : undefined)).find(Boolean);
-      return m ? [m.id, ...m.baseColor, m.metallic, m.roughness].join(":") : "default";
+      const sig = m ? [m.id, ...m.baseColor, m.metallic, m.roughness].join(":") : "default";
+      return `${o?.id ?? ""}|${sig}`;
     },
     cameraMoved: (cb) => {
       const start = vp.getCameraState().position;

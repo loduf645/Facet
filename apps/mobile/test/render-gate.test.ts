@@ -17,14 +17,18 @@ describe("render pause gate ", () => {
     expect(resumes).toBe(1);
   });
 
-  it("canvas interaction overrides the pause (guide camera step)", () => {
-    setOverlayOpen("guide", true);
+  it("canvas interaction overrides the pause", () => {
+    setOverlayOpen("sheet:Material:1", true);
     expect(renderPaused()).toBe(true);
     setCanvasInteracting(true);
     expect(renderPaused()).toBe(false);
     setCanvasInteracting(false);
     expect(renderPaused()).toBe(true);
-    setOverlayOpen("guide", false);
+    setOverlayOpen("sheet:Material:1", false);
+    expect(renderPaused()).toBe(false);
+  });
+
+  it("nothing pauses rendering by default (guide holds no pause)", () => {
     expect(renderPaused()).toBe(false);
   });
 });
