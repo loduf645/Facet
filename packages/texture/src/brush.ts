@@ -26,6 +26,80 @@ export interface StrokePoint {
   u: number;
   v: number;
   pressure?: number;
+  /**
+   * Lift the pen before this point: stamp here without interpolating a line
+   * from the previous point. Set when the finger crosses a UV seam — adjacent
+   * faces can sit far apart in UV space, and interpolating between them
+   * paints a stray line across unrelated islands. Still one stroke/undo.
+   */
+  break?: boolean;
+  /**
+   * Face the finger was on. With clip UVs given to StrokeSession, dabs are
+   * clipped to this face's UV polygon (inflated 2 texels into the gutter):
+   * packed islands sit ~9 texels apart while a brush radius is ~24, so an
+   * unclipped dab near an island border bleeds onto the neighbouring
+   * island — paint "through" to the cube's bottom face. Points without a
+   * face (raw UV painting via MCP) stay unclipped.
+   */
+  face?: number;
+}
+
+/**
+ * Should a paint stroke break (lift the pen) moving from one face to another?
+ * Exact seam test, not a distance heuristic: faces sharing an edge whose
+ * shared vertices carry identical UVs are one continuous island, so even a
+ * fast swipe across them interpolates correctly. A shared edge with
+ * different UVs is a seam; no shared edge means the finger jumped. There
+ * is deliberately no small-jump exemption: packed islands sit a few texels
+ * apart, so a short UV jump between non-adjacent faces would interpolate
+ * straight into the neighbouring island. Continuity at corners comes from
+ * the per-face bridge and screen-space subdivision in the paint tool.
+ */
+export function uvSeamBreakNeeded(args: {
+  faces: readonly (readonly number[])[];
+  uvs: readonly (readonly (readonly [number, number])[])[] | null;
+  prevFace: number;
+  nextFace: number;
+  prevUv: readonly [number, number];
+  nextUv: readonly [number, number];
+  brushSizePx: number;
+  textureWidth: number;
+  textureHeight: number;
+}): boolean {
+  const { faces, uvs, prevFace, nextFace, prevUv, nextUv } = args;
+  if (prevFace === nextFace) return false;
+  if (!uvs || !faces[prevFace] || !faces[nextFace] || !uvs[prevFace] || !uvs[nextFace]) return true;
+  const prevCornerUv = new Map<number, readonly [number, number]>();
+  faces[prevFace].forEach((v, c) => prevCornerUv.set(v, uvs[prevFace][c]));
+  let shared = 0;
+  for (let c = 0; c < faces[nextFace].length; c++) {
+    const prev = prevCornerUv.get(faces[nextFace][c]);
+    if (!prev) continue;
+    shared++;
+    const next = uvs[nextFace][c];
+    if (!next || Math.abs(prev[0] - next[0]) > 1e-6 || Math.abs(prev[1] - next[1]) > 1e-6) return true; // seam
+  }
+  return shared < 2;
+}
+
+/**
+ * Travelling along a cube edge, the raycast alternates faces every pointer
+ * event, so each seam break stamps one isolated dab per face and the line
+ * comes out dotted. When the finger re-enters a face it painted moments ago
+ * in the same stroke, bridging from that face's last UV (a break point
+ * there, then interpolate) fills the dots. Only within a few brush
+ * diameters — a genuine jump elsewhere must stay a lift.
+ */
+export function seamBridgeWorthIt(
+  lastUvOnFace: readonly [number, number],
+  nextUv: readonly [number, number],
+  brushSizePx: number,
+  textureWidth: number,
+  textureHeight: number,
+  factor = 4,
+): boolean {
+  const jumpPx = Math.hypot((nextUv[0] - lastUvOnFace[0]) * textureWidth, (nextUv[1] - lastUvOnFace[1]) * textureHeight);
+  return jumpPx <= brushSizePx * factor;
 }
 
 /** A rectangular pixel diff that can be swapped in either direction (undo / redo). */
@@ -130,14 +204,23 @@ export class StrokeSession {
   private readonly original: Uint8ClampedArray;
   private readonly mask: Float32Array;
   private last: { x: number; y: number } | null = null;
+  private lastFace: number | undefined;
+  private readonly clipUvs: readonly (readonly (readonly [number, number])[])[] | null;
+  private readonly clipCache = new Map<number, ClipPoly>();
   private carry = 0;
   /** Inclusive dirty rectangle of stamped pixels; null until the first stamp lands. */
   private dirty: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
 
-  constructor(doc: TextureDoc, layerId: string, brush: BrushSettings) {
+  constructor(
+    doc: TextureDoc,
+    layerId: string,
+    brush: BrushSettings,
+    clipUvs?: readonly (readonly (readonly [number, number])[])[] | null,
+  ) {
     this.doc = doc;
     this.layerId = layerId;
     this.brush = { ...brush };
+    this.clipUvs = clipUvs ?? null;
     this.original = doc.getLayer(layerId).pixels.slice();
     this.mask = new Float32Array(doc.width * doc.height);
   }
@@ -148,24 +231,47 @@ export class StrokeSession {
     const y = (1 - p.v) * this.doc.height;
     const pressure = Math.min(1, Math.max(0, p.pressure ?? 1));
     const step = Math.max(1, this.brush.size * this.brush.spacing);
-    if (!this.last) {
-      this.stamp(x, y, pressure);
+    if (!this.last || p.break) {
+      this.stamp(x, y, pressure, this.clipPolys([p.face]));
       this.last = { x, y };
+      this.lastFace = p.face;
       this.carry = 0;
       return;
     }
+    // Interpolated dabs may sit on either side of a shared edge: clip to
+    // the union of both faces so coverage along the edge stays whole.
+    const clip = this.clipPolys([this.lastFace, p.face]);
     const dx = x - this.last.x;
     const dy = y - this.last.y;
     const dist = Math.hypot(dx, dy);
     if (dist > 0) {
       let d = step - this.carry;
       while (d <= dist) {
-        this.stamp(this.last.x + (dx * d) / dist, this.last.y + (dy * d) / dist, pressure);
+        this.stamp(this.last.x + (dx * d) / dist, this.last.y + (dy * d) / dist, pressure, clip);
         d += step;
       }
       this.carry = dist - (d - step);
     }
     this.last = { x, y };
+    this.lastFace = p.face;
+  }
+
+  /** Pixel-space UV polygons for the given faces, or null when unclipped. */
+  private clipPolys(faces: (number | undefined)[]): ClipPoly[] | null {
+    if (!this.clipUvs) return null;
+    const polys: ClipPoly[] = [];
+    for (const face of faces) {
+      if (face === undefined) continue;
+      let poly = this.clipCache.get(face);
+      if (!poly) {
+        const uvs = this.clipUvs[face];
+        if (!uvs || uvs.length === 0) continue;
+        poly = makeClipPoly(uvs.map(([u, v]) => [u * this.doc.width, (1 - v) * this.doc.height] as [number, number]));
+        this.clipCache.set(face, poly);
+      }
+      polys.push(poly);
+    }
+    return polys.length ? polys : null;
   }
 
   finish(): TexturePatch | null {
@@ -191,7 +297,7 @@ export class StrokeSession {
     this.doc.version++;
   }
 
-  private stamp(cx: number, cy: number, pressure: number): void {
+  private stamp(cx: number, cy: number, pressure: number, clip: ClipPoly[] | null = null): void {
     const { width, height } = this.doc;
     const layer = this.doc.getLayer(this.layerId);
     const r = Math.max(0.5, this.brush.size / 2);
@@ -214,6 +320,7 @@ export class StrokeSession {
       for (let x = x0; x <= x1; x++) {
         const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / r;
         if (d >= 1) continue;
+        if (clip && !insideClip(x + 0.5, y + 0.5, clip)) continue;
         let coverage = 1;
         if (hardness < 1 && d > hardness) {
           const t = (d - hardness) / (1 - hardness);
@@ -243,4 +350,55 @@ export class StrokeSession {
       }
     }
   }
+}
+
+interface ClipPoly {
+  pts: [number, number][];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function makeClipPoly(pts: [number, number][]): ClipPoly {
+  return {
+    pts,
+    minX: Math.min(...pts.map((q) => q[0])),
+    maxX: Math.max(...pts.map((q) => q[0])),
+    minY: Math.min(...pts.map((q) => q[1])),
+    maxY: Math.max(...pts.map((q) => q[1])),
+  };
+}
+
+/**
+ * Inside any clip polygon, or within 2 texels of its border (paint may
+ * spill slightly into the gutter — that hides mip seams — but the gutter
+ * is wider than 2 texels, so it never reaches the next island).
+ * Degenerate polygons (bevel corner fills) work via the distance test.
+ * Bbox reject + ray-cast-first keep the per-pixel cost low: the
+ * edge-distance test only runs for pixels outside the polygon.
+ */
+function insideClip(x: number, y: number, polys: ClipPoly[]): boolean {
+  for (const poly of polys) {
+    if (x < poly.minX - 2 || x > poly.maxX + 2 || y < poly.minY - 2 || y > poly.maxY + 2) continue;
+    const pts = poly.pts;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const [xi, yi] = pts[i];
+      const [xj, yj] = pts[j];
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    if (inside) return true;
+    // Outside: within 2 texels of any border segment still counts.
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const [xi, yi] = pts[i];
+      const [xj, yj] = pts[j];
+      const dx = xi - xj;
+      const dy = yi - yj;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 === 0 ? 0 : Math.min(1, Math.max(0, ((x - xj) * dx + (y - yj) * dy) / len2));
+      if (Math.hypot(x - (xj + dx * t), y - (yj + dy * t)) <= 2) return true;
+    }
+  }
+  return false;
 }

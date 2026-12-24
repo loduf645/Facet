@@ -19,6 +19,7 @@ export function hintText(
   loopCutTool: boolean,
   selectKind: "face" | "edge" = "face",
   multiSelectMode = false,
+  placing = false,
 ): string {
   switch (mode) {
     case "animate":
@@ -28,7 +29,9 @@ export function hintText(
           ? "Drag the scrubber to preview · move the object, then tap Key"
           : "Tap an object to animate it";
     case "object":
-      return selected
+      return placing
+        ? `Tap a surface to place "${name ?? "object"}" on it`
+        : selected
         ? moveTool
           ? "Drag object to move · empty space, edge, or hold+drag to orbit"
           : "Move off: drag to orbit · pinch to zoom"

@@ -95,4 +95,123 @@ describe("MCP friction", () => {
     const r3 = validateScene([closed]);
     expect(r3.objects[0]).toMatchObject({ kind: "solid", watertight: true, openEdges: 0 });
   });
+
+  it("assigning a textured material to a UV-less primitive auto-unwraps in one undo step", () => {
+    const doc = new FacetDocument();
+    const { id } = run(doc, { type: "object.add", primitive: "cylinder" })!;
+    expect(doc.objects.get(id)!.mesh.uvs).toBeNull(); // primitives are born without UVs
+    run(doc, { type: "texture.create", width: 64, height: 64, checker: true });
+    run(doc, { type: "material.create", name: "Skin" });
+    run(doc, { type: "material.setTexture", materialId: "m1", textureId: "t1" });
+    const res = run(doc, { type: "material.assign", objectId: id, materialId: "m1" })!;
+    expect(res.uvAutoUnwrapped).toEqual([id]);
+    const mesh = doc.objects.get(id)!.mesh;
+    expect(mesh.uvs).not.toBeNull();
+    expect(mesh.uvs!.length).toBe(mesh.faces.length);
+    // One undo removes assignment AND the generated UVs together.
+    expect(doc.undo()).toBe(true);
+    expect(doc.objects.get(id)!.mesh.uvs).toBeNull();
+    expect(doc.objects.get(id)!.slots).not.toContain("m1");
+    expect(doc.redo()).toBe(true);
+    expect(doc.objects.get(id)!.mesh.uvs).not.toBeNull();
+  });
+
+  it("setTexture auto-unwraps every UV-less object already wearing the material", () => {
+    const doc = new FacetDocument();
+    const a = run(doc, { type: "object.add", primitive: "cube" })!.id;
+    const b = run(doc, { type: "object.add", primitive: "sphere" })!.id;
+    const c = run(doc, { type: "object.add", primitive: "cone" })!.id;
+    run(doc, { type: "material.create", name: "Shared" });
+    // Untextured assign must NOT unwrap (no texture to show yet).
+    expect(run(doc, { type: "material.assign", objectId: a, materialId: "m1" })!.uvAutoUnwrapped).toEqual([]);
+    run(doc, { type: "material.assign", objectId: b, materialId: "m1" });
+    run(doc, { type: "uv.unwrap", id: b, method: "smart" }); // b already has UVs
+    const bUvs = doc.objects.get(b)!.mesh.uvs;
+    run(doc, { type: "texture.create", width: 32, height: 32, checker: true });
+    const res = run(doc, { type: "material.setTexture", materialId: "m1", textureId: "t1" })!;
+    expect(res.uvAutoUnwrapped).toEqual([a]); // not b (has UVs), not c (not wearing m1)
+    expect(doc.objects.get(a)!.mesh.uvs).not.toBeNull();
+    expect(doc.objects.get(b)!.mesh.uvs).toBe(bUvs); // untouched
+    expect(doc.objects.get(c)!.mesh.uvs).toBeNull();
+    expect(doc.undo()).toBe(true);
+    expect(doc.objects.get(a)!.mesh.uvs).toBeNull();
+    expect(doc.materials.get("m1")!.textureId).toBeNull();
+  });
+
+  it("topology edits that clear UVs say so in the result", () => {
+    const doc = new FacetDocument();
+    const { id } = run(doc, { type: "object.add", primitive: "cube" })!;
+    const plain = run(doc, { type: "mesh.extrude", id, faces: [0], distance: 0.5 })!;
+    expect(plain.uvCleared).toBeUndefined(); // nothing to clear, no noise
+    doc.undo();
+    run(doc, { type: "uv.unwrap", id, method: "smart" });
+    const res = run(doc, { type: "mesh.extrude", id, faces: [0], distance: 0.5 })!;
+    expect(res.uvCleared).toBe(true);
+    expect(String(res.warning)).toContain("facet_unwrap_uv");
+    expect(doc.objects.get(id)!.mesh.uvs).toBeNull();
+  });
+
+  it("extrude/inset/bevel report sideFaces; counts when includeSelectFaces is false", () => {
+    const doc = new FacetDocument();
+    const { id } = run(doc, { type: "object.add", primitive: "cube" })!;
+    const ex = run(doc, { type: "mesh.extrude", id, faces: [4], distance: 0.5 })!;
+    expect(ex.selectFaces).toEqual([4]);
+    expect(ex.sideFaces).toEqual([6, 7, 8, 9]);
+    doc.undo();
+    const ins = run(doc, { type: "mesh.inset", id, faces: [4], amount: 0.3, includeSelectFaces: false })!;
+    expect(ins.selectFaces).toBeUndefined();
+    expect(ins.sideFaces).toBeUndefined();
+    expect(ins.sideFacesCount).toBe(4);
+    doc.undo();
+    const bev = run(doc, { type: "mesh.bevel", id, faces: [4], amount: 0.2 })!;
+    expect(bev.selectFaces).toEqual([4]);
+    expect(bev.sideFaces).toEqual([6, 7, 8, 9]);
+  });
+
+  it("weld reports merged counts and a no-op weld adds no undo step", () => {
+    const doc = new FacetDocument();
+    const { id } = run(doc, { type: "object.add", primitive: "cube" })!;
+    const noop = run(doc, { type: "mesh.weld", id, distance: 0.001 })!;
+    expect(noop).toMatchObject({ merged: 0, verticesBefore: 8, verticesAfter: 8 });
+    expect(doc.undo()).toBe(true); // undoes the add, not a weld step
+    expect(doc.objects.size).toBe(0);
+    doc.redo();
+    const welded = run(doc, { type: "mesh.weld", id, distance: 10 })!;
+    expect(welded.merged).toBeGreaterThan(0);
+    expect(welded.verticesAfter).toBeLessThan(welded.verticesBefore);
+    expect(doc.undo()).toBe(true);
+    expect(doc.objects.get(id)!.mesh.vertexCount).toBe(8);
+  });
+
+  it("duplicate many objects with offset and group copy in one undo step", () => {
+    const doc = new FacetDocument();
+    const body = run(doc, { type: "object.add", primitive: "cube", name: "Body", position: [0, 0, 0] })!.id;
+    const wheel = run(doc, { type: "object.add", primitive: "cylinder", name: "Wheel", position: [1, 0, 0] })!.id;
+    const other = run(doc, { type: "object.add", primitive: "sphere", name: "Other" })!.id;
+    const car = run(doc, { type: "group.create", name: "Car", objectIds: [body, wheel] })!.id;
+    run(doc, { type: "group.create", name: "Partial", objectIds: [body, other] });
+    const res = run(doc, { type: "object.duplicate", ids: [body, wheel], offset: [5, 0, 0], group: true })!;
+    expect(res.ids).toHaveLength(2);
+    expect(res.id).toBe(res.ids[0]);
+    expect(doc.objects.get(res.ids[0])!.position).toEqual([5, 0, 0]);
+    expect(doc.objects.get(res.ids[1])!.position).toEqual([6, 0, 0]);
+    expect(res.groupIds).toHaveLength(1); // Car copied, Partial (member outside the set) not
+    const copiedGroup = doc.groups.get(res.groupIds[0])!;
+    expect(copiedGroup.name).toBe("Car copy");
+    expect(copiedGroup.objectIds).toEqual(res.ids);
+    expect(doc.groups.get(car)!.objectIds).toEqual([body, wheel]); // original untouched
+    expect(doc.undo()).toBe(true); // one step removes copies + copied group
+    expect(doc.objects.size).toBe(3);
+    expect(doc.groups.size).toBe(2);
+    expect(doc.redo()).toBe(true);
+    expect(doc.objects.size).toBe(5);
+    // Exactly one of id/ids, and the old single form still works.
+    expect(doc.execute({ type: "object.duplicate", id: body, ids: [wheel] }).ok).toBe(false);
+    expect(doc.execute({ type: "object.duplicate" }).ok).toBe(false);
+    // Leftover empty ids beside id is rejected by schema (min 1), never a silent no-op.
+    expect(doc.execute({ type: "object.duplicate", id: other, ids: [] }).ok).toBe(false);
+    const single = run(doc, { type: "object.duplicate", id: other })!;
+    expect(single.ids).toEqual([single.id]);
+    expect(doc.objects.get(single.id)!.position).toEqual(doc.objects.get(other)!.position);
+  });
 });

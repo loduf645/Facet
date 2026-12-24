@@ -269,6 +269,7 @@ function parseContainer(data: Uint8Array | string, resources: Record<string, Uin
     let text = "";
     while (offset + 8 <= data.length) {
       const len = view.getUint32(offset, true);
+      if (offset + 8 + len > data.length) throw new Error("Truncated GLB chunk");
       const type = view.getUint32(offset + 4, true);
       const body = data.subarray(offset + 8, offset + 8 + len);
       if (type === 0x4e4f534a) text = utf8Decode(body);
@@ -300,14 +301,29 @@ function readAccessor(json: GltfJson, buffers: Uint8Array[], index: number): { v
   const size = TYPE_SIZE[acc.type];
   const compBytes = COMPONENT_BYTES[acc.componentType];
   if (!size || !compBytes) throw new Error(`Unsupported accessor type ${acc.type}/${acc.componentType}`);
+  // Validate counts and ranges BEFORE allocating: a header claiming tens of
+  // millions of elements over a tiny buffer must fail fast, not allocate.
+  if (!Number.isInteger(acc.count) || acc.count < 0 || acc.count > 2_000_000 || acc.count * size > 6_000_000) {
+    throw new Error(`glTF accessor ${index} count ${acc.count} is out of range`);
+  }
   const values = new Array<number>(acc.count * size).fill(0);
   if (acc.bufferView === undefined) return { values, size };
   const view = json.bufferViews?.[acc.bufferView];
   if (!view) throw new Error(`glTF bufferView ${acc.bufferView} missing`);
   const buffer = buffers[view.buffer];
+  if (!buffer) throw new Error(`glTF buffer ${view.buffer} missing`);
+  const viewStart = view.byteOffset ?? 0;
+  if (!Number.isInteger(viewStart) || viewStart < 0 || !Number.isInteger(view.byteLength) || view.byteLength < 0 || viewStart + view.byteLength > buffer.length) {
+    throw new Error(`glTF bufferView ${acc.bufferView} range is outside its buffer`);
+  }
   const dv = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   const stride = view.byteStride ?? size * compBytes;
-  const base = (view.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  if (!Number.isInteger(stride) || stride < compBytes || stride > 1024) throw new Error(`glTF bufferView ${acc.bufferView} byteStride is invalid`);
+  const accOffset = acc.byteOffset ?? 0;
+  if (!Number.isInteger(accOffset) || accOffset < 0) throw new Error(`glTF accessor ${index} byteOffset is invalid`);
+  const base = viewStart + accOffset;
+  const needed = acc.count === 0 ? 0 : accOffset + (acc.count - 1) * stride + size * compBytes;
+  if (needed > view.byteLength) throw new Error(`glTF accessor ${index} overruns its bufferView`);
   for (let i = 0; i < acc.count; i++) {
     for (let k = 0; k < size; k++) {
       const o = base + i * stride + k * compBytes;
@@ -337,22 +353,39 @@ export function importGltf(data: Uint8Array | string, opts: { resources?: Record
   let sawTexture = false;
   let skippedModes = 0;
 
+  const unit = (v: number | undefined, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback;
   const materialOf = (index: number | undefined): ImportedMaterial => {
+    if (index !== undefined && (!Number.isInteger(index) || index < 0 || index >= (json.materials?.length ?? 0))) {
+      throw new Error(`glTF material ${index} missing`);
+    }
     const m = index === undefined ? undefined : json.materials?.[index];
     const pbr = m?.pbrMetallicRoughness;
     if (pbr?.baseColorTexture) sawTexture = true;
     const c = pbr?.baseColorFactor ?? [1, 1, 1, 1];
     return {
       name: m?.name ?? "default",
-      baseColor: [c[0], c[1], c[2], c[3]],
-      metallic: pbr?.metallicFactor ?? 1,
-      roughness: pbr?.roughnessFactor ?? 1,
-      emissive: m?.emissiveFactor ? [m.emissiveFactor[0], m.emissiveFactor[1], m.emissiveFactor[2]] : undefined,
+      baseColor: [unit(c[0], 1), unit(c[1], 1), unit(c[2], 1), unit(c[3], 1)],
+      metallic: unit(pbr?.metallicFactor, 1),
+      roughness: unit(pbr?.roughnessFactor, 1),
+      emissive: m?.emissiveFactor ? [unit(m.emissiveFactor[0], 0), unit(m.emissiveFactor[1], 0), unit(m.emissiveFactor[2], 0)] : undefined,
     };
   };
 
+  // A DAG of shared child nodes would otherwise expand exponentially
+  // (depth 17 of shared pairs = 131k objects from <1 KB). glTF nodes form
+  // a tree; a revisited node is malformed, so visit each at most once.
+  const visitedNodes = new Set<number>();
+  let totalVertices = 0;
+  let totalFaces = 0;
   const visit = (nodeIndex: number, parent: Mat4, depth: number): void => {
     if (depth > 64) throw new Error("glTF node hierarchy too deep");
+    if (visitedNodes.has(nodeIndex)) {
+      if (!warnings.some((w) => w.includes("shared/cyclic"))) warnings.push("glTF node graph has shared/cyclic nodes; repeats were skipped");
+      return;
+    }
+    visitedNodes.add(nodeIndex);
+    if (objects.length > 500) throw new Error("glTF file has too many objects (over 500)");
     const node = json.nodes?.[nodeIndex];
     if (!node) return;
     const local = node.matrix && node.matrix.length === 16 ? node.matrix : trs(node.translation, node.rotation, node.scale);
@@ -381,20 +414,28 @@ export function importGltf(data: Uint8Array | string, opts: { resources?: Record
         skippedModes++;
         continue;
       }
+      if (prim.attributes.POSITION === undefined) throw new Error("glTF primitive has no POSITION attribute");
       const pos = readAccessor(json, buffers, prim.attributes.POSITION);
+      if (pos.size !== 3) throw new Error("glTF POSITION accessor must be VEC3");
       const uv = prim.attributes.TEXCOORD_0 !== undefined ? readAccessor(json, buffers, prim.attributes.TEXCOORD_0) : null;
-      const index = prim.indices !== undefined ? readAccessor(json, buffers, prim.indices).values : null;
+      if (uv && uv.size !== 2) throw new Error("glTF TEXCOORD_0 accessor must be VEC2");
+      const indexAcc = prim.indices !== undefined ? readAccessor(json, buffers, prim.indices) : null;
+      if (indexAcc && indexAcc.size !== 1) throw new Error("glTF indices accessor must be SCALAR");
+      const index = indexAcc?.values ?? null;
       const base = mesh.positions.length;
       const count = pos.values.length / 3;
+      totalVertices += count;
+      totalFaces += Math.floor((index ? index.length : count) / 3);
+      if (totalVertices > 2_000_000 || totalFaces > 2_000_000) throw new Error("glTF file is too large (over 2M vertices/faces)");
       for (let i = 0; i < count; i++) {
         const x = pos.values[i * 3];
         const y = pos.values[i * 3 + 1];
         const z = pos.values[i * 3 + 2];
-        mesh.addVertex([
-          world[0] * x + world[4] * y + world[8] * z + world[12],
-          world[1] * x + world[5] * y + world[9] * z + world[13],
-          world[2] * x + world[6] * y + world[10] * z + world[14],
-        ]);
+        const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+        const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
+        const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+        if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) throw new Error("glTF vertex position is not finite");
+        mesh.addVertex([wx, wy, wz]);
       }
       let slot = slotOf.get(prim.material);
       if (slot === undefined) {
@@ -406,6 +447,10 @@ export function importGltf(data: Uint8Array | string, opts: { resources?: Record
       const triCount = Math.floor((index ? index.length : count) / 3);
       for (let t = 0; t < triCount; t++) {
         const tri = [0, 1, 2].map((k) => (index ? index[t * 3 + k] : t * 3 + k));
+        for (const v of tri) {
+          if (!Number.isInteger(v) || v < 0 || v >= count) throw new Error(`glTF face references vertex ${v} but the primitive has ${count}`);
+          if (uv && (!Number.isFinite(uv.values[v * 2]) || !Number.isFinite(uv.values[v * 2 + 1]))) throw new Error("glTF uv is not finite");
+        }
         if (flip) tri.reverse();
         mesh.addFace(tri.map((v) => base + v), slot);
         if (uv) {

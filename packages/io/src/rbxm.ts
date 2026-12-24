@@ -96,6 +96,11 @@ function lengthPrefixed(s: string): Uint8Array {
 }
 
 export function lz4Decompress(src: Uint8Array, outLen: number): Uint8Array {
+  // A chunk header must not be able to claim a huge allocation: cap the
+  // decompressed size absolutely and by expansion ratio over the input.
+  if (!Number.isInteger(outLen) || outLen < 0 || outLen > 64 * 1024 * 1024 || outLen > src.length * 300 + 1024) {
+    throw new Error("lz4: declared output size is implausible");
+  }
   const out = new Uint8Array(outLen);
   let ip = 0;
   let op = 0;
@@ -114,6 +119,7 @@ export function lz4Decompress(src: Uint8Array, outLen: number): Uint8Array {
     ip += lit;
     op += lit;
     if (ip >= src.length) break;
+    if (ip + 1 >= src.length) throw new Error("lz4: truncated match offset");
     const offset = src[ip] | (src[ip + 1] << 8);
     ip += 2;
     if (offset === 0 || offset > op) throw new Error("lz4: bad match offset");
@@ -437,14 +443,22 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const classCount = view.getInt32(16, true);
   const instanceCount = view.getInt32(20, true);
+  if (classCount < 0 || classCount > 10_000 || instanceCount < 0 || instanceCount > 100_000) {
+    throw new Error("Corrupt .rbxm header (implausible class/instance count)");
+  }
 
   const classes = new Map<number, { name: string; refs: number[] }>();
   const byRef = new Map<number, RbxInstance>();
   let offset = 32;
   const readStr = (bytes: Uint8Array, o: number): [string, number] => {
+    if (o < 0 || o + 4 > bytes.length) throw new Error("Truncated .rbxm string");
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const len = dv.getUint32(o, true);
+    if (len > bytes.length - (o + 4)) throw new Error("Truncated .rbxm string");
     return [utf8Decode(bytes.subarray(o + 4, o + 4 + len)), o + 4 + len];
+  };
+  const need = (body: Uint8Array, o: number, bytes: number, what: string) => {
+    if (o < 0 || bytes < 0 || o + bytes > body.length) throw new Error(`Truncated .rbxm ${what}`);
   };
 
   while (offset + 16 <= data.length) {
@@ -453,6 +467,7 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
     const rawLen = view.getUint32(offset + 8, true);
     offset += 16;
     const stored = compLen === 0 ? rawLen : compLen;
+    if (rawLen > 64 * 1024 * 1024) throw new Error("Corrupt .rbxm chunk (declared size too large)");
     if (offset + stored > data.length) throw new Error("Truncated .rbxm chunk");
     const body = compLen === 0 ? data.subarray(offset, offset + rawLen) : lz4Decompress(data.subarray(offset, offset + compLen), rawLen);
     offset += stored;
@@ -460,9 +475,13 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
 
     if (name === "END") break;
     if (name === "INST") {
+      need(body, 0, 4, "INST chunk");
       const classId = bv.getUint32(0, true);
       const [className, next] = readStr(body, 4);
+      need(body, next, 5, "INST chunk");
       const count = bv.getUint32(next + 1, true);
+      if (count > 100_000) throw new Error("Corrupt .rbxm INST count");
+      need(body, next + 5, count * 4, "INST refs");
       const refs = decodeRefs(body, next + 5, count);
       classes.set(classId, { name: className, refs });
       for (const ref of refs) byRef.set(ref, { ref, className, parent: -1, props: {} });
@@ -470,7 +489,9 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
       const classId = bv.getUint32(0, true);
       const cls = classes.get(classId);
       if (!cls) continue;
+      need(body, 0, 4, "PROP chunk");
       const [propName, next] = readStr(body, 4);
+      need(body, next, 1, "PROP chunk");
       const type = body[next];
       let o = next + 1;
       const n = cls.refs.length;
@@ -484,30 +505,38 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
           });
           break;
         case T.bool:
+          need(body, o, n, "PROP bool values");
           values = Array.from(body.subarray(o, o + n), (b) => b !== 0);
           break;
         case T.int32:
+          need(body, o, n * 4, "PROP int values");
           values = deinterleave(body, o, n).map(unzigzag);
           break;
         case T.float:
+          need(body, o, n * 4, "PROP float values");
           values = deinterleave(body, o, n).map(unrotateFloat);
           break;
         case T.enum:
+          need(body, o, n * 4, "PROP enum values");
           values = deinterleave(body, o, n);
           break;
         case T.vector3: {
+          need(body, o, n * 12, "PROP vector3 values");
           const planes = [0, 1, 2].map((k) => deinterleave(body, o + k * n * 4, n).map(unrotateFloat));
           values = cls.refs.map((_, i) => [planes[0][i], planes[1][i], planes[2][i]]);
           break;
         }
         case T.color3uint8:
+          need(body, o, n * 3, "PROP color values");
           values = cls.refs.map((_, i) => [body[o + i], body[o + n + i], body[o + 2 * n + i]]);
           break;
         case T.cframe: {
+          need(body, o, n + n * 12, "PROP cframe values");
           const rots: number[][] = [];
           for (let i = 0; i < n; i++) {
             const id = body[o++];
             if (id === 0) {
+              need(body, o, 36, "PROP cframe rotation");
               const r: number[] = [];
               for (let k = 0; k < 9; k++, o += 4) r.push(bv.getFloat32(o, true));
               rots.push(r);
@@ -516,6 +545,7 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
               rots.push(IDENTITY_ROT);
             }
           }
+          need(body, o, n * 12, "PROP cframe positions");
           const planes = [0, 1, 2].map((k) => deinterleave(body, o + k * n * 4, n).map(unrotateFloat));
           values = rots.map((rot, i) => ({ pos: [planes[0][i], planes[1][i], planes[2][i]] as Vec3, rot }));
           break;
@@ -525,7 +555,10 @@ export function readRbxm(data: Uint8Array): { instances: RbxInstance[]; warnings
       }
       if (values) cls.refs.forEach((ref, i) => (byRef.get(ref)!.props[propName] = values![i]));
     } else if (name === "PRNT") {
+      need(body, 0, 5, "PRNT chunk");
       const count = bv.getUint32(1, true);
+      if (count > 100_000) throw new Error("Corrupt .rbxm PRNT count");
+      need(body, 5, count * 8, "PRNT refs");
       const children = decodeRefs(body, 5, count);
       const parents = decodeRefs(body, 5 + count * 4, count);
       children.forEach((child, i) => {
@@ -572,6 +605,7 @@ function boxMesh(size: Vec3, rot: number[], pos: Vec3): EditMesh {
  */
 export function importRbxm(data: Uint8Array, opts: { studsPerUnit?: number } = {}): ImportResult {
   const s = opts.studsPerUnit ?? DEFAULT_STUDS_PER_UNIT;
+  if (!Number.isFinite(s) || s <= 0) throw new Error("studsPerUnit must be a positive finite number");
   const { instances, warnings } = readRbxm(data);
   const objects: ImportResult["objects"] = [];
   const skipped = new Map<string, number>();
@@ -581,6 +615,10 @@ export function importRbxm(data: Uint8Array, opts: { studsPerUnit?: number } = {
       const size = inst.props.Size as Vec3 | undefined;
       const cf = inst.props.CFrame as CFrameValue | undefined;
       if (!size || !cf) continue;
+      if (![...size, ...cf.pos, ...cf.rot].every(Number.isFinite)) {
+        warnings.push(`Part "${String(inst.props.Name ?? "Part")}" skipped: non-finite size/position`);
+        continue;
+      }
       const mesh = boxMesh(
         [size[0] / s, size[1] / s, size[2] / s],
         cf.rot,

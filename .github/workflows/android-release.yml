@@ -1,8 +1,6 @@
 name: Android release
 
-# Jalankan manual saja (Actions > Android release > Run workflow).
-# Repo publik tidak memegang secret keystore, jadi tag TIDAK memicu build
-# rilis di sini; APK resmi dibangun di repo privat lalu diunggah manual.
+# Jalankan manual (Actions > Android release > Run workflow) atau dengan tag v*.
 on:
   workflow_dispatch:
     inputs:
@@ -11,9 +9,12 @@ on:
         type: boolean
         default: false
       upload_release:
-        description: "Upload AAB/APK + APK debug terpasang ke GitHub Release (prerelease)"
+        description: "Upload APK release ke GitHub Release (prerelease). AAB dan APK debug tidak dipublikasikan"
         type: boolean
         default: false
+  # Public mirror: no signing secrets here, signed builds run from the
+  # private repo and the APK is attached to the Release. Manual only;
+  # a tag here must never trigger an unsigned/AAB build.
 
 # contents: write hanya dipakai step "Upload to GitHub Release" (gh release);
 # step itu sendiri hanya jalan bila input upload_release dicentang.
@@ -48,6 +49,13 @@ jobs:
         id: ver
         run: echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      # versionCode = 11000 + nomor run: lantai versi supaya monoton lintas repo
+      # (run_number per-repo; build uji privat sudah mencapai 57, rilis publik
+      # tidak boleh lebih kecil atau Android menolak update menimpa).
+      # Dihitung di shell: expression GitHub Actions tidak mendukung aritmetika.
+      - name: Resolve version code
+        run: echo "FACET_VERSION_CODE=$((11000 + ${{ github.run_number }}))" >> "$GITHUB_ENV"
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck && pnpm -r test
 
@@ -73,14 +81,15 @@ jobs:
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/facet-upload.jks"
             echo "path=$RUNNER_TEMP/facet-upload.jks" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "::error::Tag release without ANDROID_KEYSTORE_BASE64 would publish an unsigned APK. Refusing."
+            exit 1
           fi
 
       - name: Build AAB (+ APK)
         working-directory: apps/mobile/android
         env:
-          # versionCode naik otomatis dengan nomor run (Play menolak versionCode yang sama)
-          FACET_VERSION_CODE: ${{ github.run_number }}
-          FACET_VERSION_NAME: ${{ github.ref_type == 'tag' && steps.ver.outputs.name || format('1.0.0-beta.{0}', github.run_number) }}
+          FACET_VERSION_NAME: ${{ github.ref_type == 'tag' && steps.ver.outputs.name || format('1.1.0-beta.{0}', github.run_number) }}
           FACET_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
           FACET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           FACET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -105,7 +114,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7 # hemat kuota storage artifact
 
-
       # Storage Release tidak memakai kuota artifact Actions, jadi jalur ini
       # tetap jalan saat kuota artifact bulan berjalan sudah habis.
       - name: Upload to GitHub Release
@@ -117,8 +125,10 @@ jobs:
           set -euo pipefail
           # Nama APK release berubah jadi app-release-unsigned.apk bila
           # keystore belum ada, jadi pakai glob, bukan nama persis.
+          # AAB is deliberately never published (owner decision: it could be
+          # re-released on Play by someone else; debug APK dropped by owner
+          # decision 2026-12-24). Signed release APK only, tag or manual.
           files=(
-            apps/mobile/android/app/build/outputs/bundle/release/*.aab
             apps/mobile/android/app/build/outputs/apk/release/*.apk
           )
           for f in "${files[@]}"; do test -s "$f"; done
@@ -136,7 +146,7 @@ jobs:
               gh release create "$RELEASE_TAG" "${files[@]}" \
                 --target "$GITHUB_SHA" \
                 --title "Facet $RELEASE_TAG" \
-                --notes "Build CI run ${{ github.run_number }}. AAB/APK release bertanda tangan keystore rilis bila secret terisi." \
+                --notes "Build CI run ${{ github.run_number }}. APK release bertanda tangan keystore rilis. AAB dan APK debug sengaja tidak dipublikasikan." \
                 --prerelease
             fi
           fi

@@ -1,6 +1,6 @@
 {
   "name": "@facet/mcp-worker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Facet MCP server on Cloudflare Workers: shared editing sessions between the Android app and AI agents.",

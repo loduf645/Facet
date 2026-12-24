@@ -413,6 +413,30 @@ export class FacetDocument {
     }
   }
 
+  /**
+   * Smart-unwraps a clone of `mesh` when it has no UVs. A textured material on
+   * a UV-less mesh renders plain white with no error anywhere (primitives are
+   * born without UVs), so putting a texture on an object generates UVs in the
+   * same undo step instead of failing silently. Returns null when UVs exist.
+   */
+  private autoUnwrapped(mesh: EditMesh): EditMesh | null {
+    if (mesh.uvs) return null;
+    const next = mesh.clone();
+    try {
+      next.uvs = unwrapSmart(next);
+    } catch (e) {
+      throw new CommandError(`Object has no UVs and auto-unwrap failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return next;
+  }
+
+  /** Topology ops clear UVs; say so in the result instead of letting the texture silently vanish. */
+  private uvClearedResult(before: EditMesh, after: EditMesh): Record<string, unknown> {
+    return before.uvs && !after.uvs
+      ? { uvCleared: true, warning: "UVs were cleared by this edit; any texture will not show until you run facet_unwrap_uv again." }
+      : {};
+  }
+
   private replaceMesh(obj: SceneObject, next: EditMesh): Change {
     const prev = obj.mesh;
     return {
@@ -425,6 +449,33 @@ export class FacetDocument {
   }
 
   private handle(cmd: Command): Handled {
+    // A live mirror copy's mesh/slots/transform are re-derived from its
+    // source after every change, so editing the copy directly would report
+    // ok and then be silently overwritten. Reject every mutating command
+    // aimed at a copy (transform/place/boolean already had their own
+    // messages; this covers mesh/uv/sculpt/material/anim paths too).
+    const MIRROR_GUARDED = new Set([
+      "object.setOrigin", "object.applyTransform",
+      "mesh.extrude", "mesh.bevel", "mesh.bevelEdges", "mesh.inset", "mesh.subdivide",
+      "mesh.loopCut", "mesh.deleteFaces", "mesh.translateVertices", "mesh.flipNormals",
+      "mesh.weld", "mesh.repair", "mesh.decimate", "mesh.proportionalTranslate", "mesh.deform",
+      "material.assign", "uv.unwrap", "uv.pack", "sculpt.stroke",
+      "anim.setKey", "anim.keyObject",
+    ]);
+    if (MIRROR_GUARDED.has(cmd.type)) {
+      const targetId = (cmd as { id?: string; objectId?: string }).objectId ?? (cmd as { id?: string }).id;
+      const target = targetId ? this.objects.get(targetId) : undefined;
+      if (target?.mirrorOf) {
+        throw new CommandError(`"${target.name}" is a live mirror copy and follows its source; edit the source or delete the copy first`);
+      }
+    }
+    if (cmd.type === "anim.setKeys") {
+      for (const k of cmd.keys) {
+        if (this.objects.get(k.objectId)?.mirrorOf) {
+          throw new CommandError("Cannot keyframe a live mirror copy; it follows its source");
+        }
+      }
+    }
     switch (cmd.type) {
       case "object.add": {
         const kind = cmd.primitive;
@@ -489,24 +540,59 @@ export class FacetDocument {
         return { changes: [{ undo: () => void (obj.name = prev), redo: () => void (obj.name = cmd.name) }] };
       }
       case "object.duplicate": {
-        const src = this.object(cmd.id);
-        const id = this.nextId("o");
-        const copy: SceneObject = {
-          ...src,
-          id,
-          name: `${src.name} copy`,
-          mesh: src.mesh.clone(),
-          position: [...src.position],
-          rotation: [...src.rotation],
-          scale: [...src.scale],
-          slots: [...src.slots],
-          mirrorOf: undefined,
-        };
-        return { changes: [this.insertChange(copy)], result: { id } };
+        // One object (id) or many (ids) in a single undo step, optionally
+        // shifted by offset. group=true also copies every group whose
+        // members are all being duplicated (partial groups are left alone,
+        // so membership meaning never changes silently). Animation tracks
+        // and live-mirror links are not copied.
+        if ((cmd.id ? 1 : 0) + (cmd.ids?.length ? 1 : 0) !== 1) {
+          throw new CommandError("duplicate needs exactly one of id or ids");
+        }
+        const sourceIds = [...new Set(cmd.ids?.length ? cmd.ids : [cmd.id!])]; // ids:[] beside id means id (agents emit leftover empty arrays)
+        const offset = cmd.offset ?? [0, 0, 0];
+        const changes: Change[] = [];
+        const idMap = new Map<string, string>();
+        for (const sourceId of sourceIds) {
+          const src = this.object(sourceId);
+          const id = this.nextId("o");
+          idMap.set(sourceId, id);
+          const copy: SceneObject = {
+            ...src,
+            id,
+            name: `${src.name} copy`,
+            mesh: src.mesh.clone(),
+            position: [src.position[0] + offset[0], src.position[1] + offset[1], src.position[2] + offset[2]],
+            rotation: [...src.rotation],
+            scale: [...src.scale],
+            slots: [...src.slots],
+            mirrorOf: undefined,
+          };
+          changes.push(this.insertChange(copy));
+        }
+        const groupIds: string[] = [];
+        if (cmd.group) {
+          for (const group of this.groups.values()) {
+            if (group.objectIds.length === 0 || !group.objectIds.every((oid) => idMap.has(oid))) continue;
+            const copy: Group = {
+              id: this.nextId("g"),
+              name: `${group.name} copy`,
+              objectIds: group.objectIds.map((oid) => idMap.get(oid)!),
+            };
+            groupIds.push(copy.id);
+            changes.push({ undo: () => void this.groups.delete(copy.id), redo: () => void this.groups.set(copy.id, copy) });
+          }
+        }
+        const ids = sourceIds.map((sourceId) => idMap.get(sourceId)!);
+        return { changes, result: { id: ids[0], ids, ...(cmd.group ? { groupIds } : {}) } };
       }
       case "object.mirror": {
         const src = this.object(cmd.id);
         if (cmd.live && cmd.apply) throw new CommandError("mirror live and apply are mutually exclusive");
+        // Chained live mirrors lose the grandchild on delete+undo (only
+        // direct copies are recorded), and apply-merge into a copy would be
+        // overwritten by the next sync. A plain snapshot copy is fine.
+        if (src.mirrorOf && cmd.live) throw new CommandError("Cannot make a live mirror of a live mirror copy; mirror the original source instead");
+        if (src.mirrorOf && cmd.apply) throw new CommandError("Cannot merge a mirror into a live mirror copy; it follows its source");
         const axis = { x: 0, y: 1, z: 2 }[cmd.axis];
         const plane = cmd.plane ?? 0;
         if (cmd.apply) {
@@ -547,6 +633,7 @@ export class FacetDocument {
       }
       case "object.placeOnSurface": {
         const obj = this.object(cmd.id);
+        if (obj.mirrorOf) throw new CommandError("A live mirror copy follows its source; place the source or delete the copy first");
         const nLen = Math.hypot(cmd.normal[0], cmd.normal[1], cmd.normal[2]);
         if (!(nLen > 1e-9) || !cmd.point.every(Number.isFinite)) throw new CommandError("placeOnSurface needs a finite point and a non-zero normal");
         const n: Vec3 = [cmd.normal[0] / nLen, cmd.normal[1] / nLen, cmd.normal[2] / nLen];
@@ -660,6 +747,7 @@ export class FacetDocument {
       }
       case "object.transform": {
         const obj = this.object(cmd.id);
+        if (obj.mirrorOf) throw new CommandError("A live mirror copy follows its source; transform the source or delete the copy first");
         const prev = { p: obj.position, r: obj.rotation, s: obj.scale, o: obj.renderOrder ?? 0 };
         const next = { p: cmd.position ?? prev.p, r: cmd.rotation ?? prev.r, s: cmd.scale ?? prev.s, o: cmd.renderOrder ?? prev.o };
         return {
@@ -746,12 +834,13 @@ export class FacetDocument {
 
       case "mesh.extrude": {
         const obj = this.object(cmd.id);
-        const { mesh, faces } = extrudeFaces(obj.mesh, cmd.faces, cmd.distance);
-        return { changes: [this.replaceMesh(obj, mesh)], result: this.selectResult(faces, cmd.includeSelectFaces) };
+        const { mesh, faces, sideFaces } = extrudeFaces(obj.mesh, cmd.faces, cmd.distance);
+        return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces, sideFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
       }
       case "mesh.bevel": {
         const obj = this.object(cmd.id);
-        return { changes: [this.replaceMesh(obj, bevelFaces(obj.mesh, cmd.faces, cmd.amount))] };
+        const { mesh, faces, sideFaces } = bevelFaces(obj.mesh, cmd.faces, cmd.amount);
+        return { changes: [this.replaceMesh(obj, mesh)], result: this.selectResult(faces, cmd.includeSelectFaces, sideFaces) };
       }
       case "mesh.bevelEdges": {
         const obj = this.object(cmd.id);
@@ -765,19 +854,19 @@ export class FacetDocument {
       }
       case "mesh.inset": {
         const obj = this.object(cmd.id);
-        const { mesh, faces } = insetFaces(obj.mesh, cmd.faces, cmd.amount);
-        return { changes: [this.replaceMesh(obj, mesh)], result: this.selectResult(faces, cmd.includeSelectFaces) };
+        const { mesh, faces, sideFaces } = insetFaces(obj.mesh, cmd.faces, cmd.amount);
+        return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces, sideFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
       }
       case "mesh.subdivide": {
         const obj = this.object(cmd.id);
         if (cmd.smooth) return { changes: [this.replaceMesh(obj, subdivideSmooth(obj.mesh))] };
         const { mesh, faces } = subdivideFaces(obj.mesh, cmd.faces);
-        return { changes: [this.replaceMesh(obj, mesh)], result: this.selectResult(faces, cmd.includeSelectFaces) };
+        return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
       }
       case "mesh.loopCut": {
         const obj = this.object(cmd.id);
         const { mesh, faces } = loopCut(obj.mesh, cmd.edge, cmd.ratio ?? 0.5);
-        return { changes: [this.replaceMesh(obj, mesh)], result: this.selectResult(faces, cmd.includeSelectFaces) };
+        return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
       }
       case "mesh.deleteFaces": {
         const obj = this.object(cmd.id);
@@ -796,7 +885,17 @@ export class FacetDocument {
       }
       case "mesh.weld": {
         const obj = this.object(cmd.id);
-        return { changes: [this.replaceMesh(obj, weldVertices(obj.mesh, cmd.distance))] };
+        const mesh = weldVertices(obj.mesh, cmd.distance);
+        const result = {
+          verticesBefore: obj.mesh.vertexCount,
+          verticesAfter: mesh.vertexCount,
+          merged: obj.mesh.vertexCount - mesh.vertexCount,
+          facesBefore: obj.mesh.faceCount,
+          facesAfter: mesh.faceCount,
+        };
+        // Nothing merged or collapsed: no undo step for a no-op.
+        if (result.merged === 0 && result.facesAfter === result.facesBefore) return { changes: [], result };
+        return { changes: [this.replaceMesh(obj, mesh)], result };
       }
       case "mesh.repair": {
         const obj = this.object(cmd.id);
@@ -868,10 +967,14 @@ export class FacetDocument {
       }
       case "material.assign": {
         const obj = this.object(cmd.objectId);
-        this.material(cmd.materialId);
+        const mat = this.material(cmd.materialId);
         const prevSlots = obj.slots;
         const prevMesh = obj.mesh;
-        const next = obj.mesh.clone();
+        // Textured material + no UVs = silently white. Generate UVs on the
+        // same clone so assign + unwrap are one undo step.
+        const unwrapped = mat.textureId ? this.autoUnwrapped(obj.mesh) : null;
+        const next = unwrapped ?? obj.mesh.clone();
+        const uvAutoUnwrapped = unwrapped ? [obj.id] : [];
         let slots = obj.slots;
         let slot = slots.indexOf(cmd.materialId);
         if (slot < 0) {
@@ -896,13 +999,28 @@ export class FacetDocument {
               },
             },
           ],
+          result: { uvAutoUnwrapped },
         };
       }
       case "material.setTexture": {
         const m = this.material(cmd.materialId);
         if (cmd.textureId !== null) this.texture(cmd.textureId);
         const prev = m.textureId;
-        return { changes: [{ undo: () => void (m.textureId = prev), redo: () => void (m.textureId = cmd.textureId) }] };
+        const changes: Change[] = [{ undo: () => void (m.textureId = prev), redo: () => void (m.textureId = cmd.textureId) }];
+        const uvAutoUnwrapped: string[] = [];
+        if (cmd.textureId !== null) {
+          // Every object already wearing this material needs UVs or the new
+          // texture renders white. Live-mirror copies derive mesh+slots from
+          // their source, so unwrapping the source covers them.
+          for (const obj of this.objects.values()) {
+            if (obj.mirrorOf || !obj.slots.includes(cmd.materialId)) continue;
+            const unwrapped = this.autoUnwrapped(obj.mesh);
+            if (!unwrapped) continue;
+            changes.push(this.replaceMesh(obj, unwrapped));
+            uvAutoUnwrapped.push(obj.id);
+          }
+        }
+        return { changes, result: { uvAutoUnwrapped } };
       }
 
       case "uv.unwrap": {
@@ -946,7 +1064,8 @@ export class FacetDocument {
         // Paint onto a scratch copy first so a failure cannot leave a half-painted layer.
         const layer = doc.getLayer(layerId);
         const backup = layer.pixels.slice();
-        const stroke = new StrokeSession(doc, layerId, { ...defaultBrush, ...stripUndefined(cmd.brush ?? {}) });
+        const clipUvs = cmd.objectId ? (this.objects.get(cmd.objectId)?.mesh.uvs ?? null) : null;
+        const stroke = new StrokeSession(doc, layerId, { ...defaultBrush, ...stripUndefined(cmd.brush ?? {}) }, clipUvs);
         for (const p of cmd.points) stroke.addPoint(p);
         const patch = stroke.finish();
         layer.pixels.set(backup); // revert; the Change re-applies via patch
@@ -1101,6 +1220,7 @@ export class FacetDocument {
       case "anim.setKey": {
         const prev = this.clip(cmd.clipId);
         this.object(cmd.objectId);
+        if (cmd.channel === "scale" && cmd.value.some((v) => Math.abs(v) < 1e-6)) throw new CommandError("scale keyframe components must be non-zero");
         const next = cloneClip(prev);
         setKey(next, cmd.objectId, cmd.channel, cmd.time, cmd.value, cmd.interp, cmd.bezier);
         return { changes: [this.replaceClip(prev, next)] };
@@ -1112,6 +1232,7 @@ export class FacetDocument {
         for (const k of cmd.keys) dedup.set(`${k.objectId}|${k.channel}|${k.time}`, k);
         for (const k of dedup.values()) {
           this.object(k.objectId);
+          if (k.channel === "scale" && k.value.some((v) => Math.abs(v) < 1e-6)) throw new CommandError("scale keyframe components must be non-zero");
           setKey(next, k.objectId, k.channel, k.time, k.value, k.interp);
         }
         return { changes: [this.replaceClip(prev, next)], result: { keys: dedup.size } };
@@ -1157,7 +1278,7 @@ export class FacetDocument {
   applyPose(clip: Clip, time: number): void {
     for (const [objectId, pose] of sampleClip(clip, time) as Map<string, Pose>) {
       const obj = this.objects.get(objectId);
-      if (!obj) continue;
+      if (!obj || obj.mirrorOf) continue; // copies follow their source, never a pose
       if (pose.position) obj.position = pose.position;
       if (pose.rotation) obj.rotation = pose.rotation;
       if (pose.scale) obj.scale = pose.scale;
@@ -1184,8 +1305,13 @@ export class FacetDocument {
   }
 
   /** Result for topology ops that select their new faces; summary mode keeps agent responses small. */
-  private selectResult(faces: number[], include?: boolean): Record<string, unknown> {
-    return include === false ? { selectFacesCount: faces.length } : { selectFaces: faces };
+  private selectResult(faces: number[], include?: boolean, sideFaces?: number[]): Record<string, unknown> {
+    const out: Record<string, unknown> = include === false ? { selectFacesCount: faces.length } : { selectFaces: faces };
+    if (sideFaces) {
+      if (include === false) out.sideFacesCount = sideFaces.length;
+      else out.sideFaces = sideFaces;
+    }
+    return out;
   }
 
   private insertChange(obj: SceneObject): Change {
@@ -1203,6 +1329,16 @@ export class FacetDocument {
    * command: when a shared session is active, push the full document afterwards (a "load").
    */
   importObjects(imported: ImportedObject[]): string[] {
+    // Validate everything before touching the document: a corrupt import
+    // (NaN vertices, dangling face indices) must not enter the scene.
+    for (const item of imported) {
+      const problems = item.mesh.validate();
+      if (problems.length > 0) throw new CommandError(`Invalid imported mesh "${item.name}": ${problems.slice(0, 3).join("; ")}`);
+      for (const m of item.materials) {
+        const nums = [...m.baseColor, m.metallic, m.roughness, ...(m.emissive ?? [])];
+        if (!nums.every(Number.isFinite)) throw new CommandError(`Invalid imported material "${m.name}": non-finite value`);
+      }
+    }
     const ids: string[] = [];
     const changes: Change[] = [];
     for (const item of imported) {

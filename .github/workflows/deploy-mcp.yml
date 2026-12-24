@@ -1,13 +1,9 @@
 name: Deploy MCP worker
 
+# Public mirror: no Cloudflare secrets here, deploys run from the private
+# repo. Manual dispatch only so pushes to this mirror stay green.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "workers/mcp/**"
-      - "packages/**"
-      - "pnpm-lock.yaml"
 
 permissions:
   contents: read

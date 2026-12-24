@@ -165,6 +165,13 @@ export class EditMesh {
   validate(): string[] {
     const errors: string[] = [];
     const n = this.positions.length;
+    for (let i = 0; i < n; i++) {
+      const p = this.positions[i];
+      if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) {
+        errors.push(`vertex ${i} has a non-finite position`);
+        if (errors.length >= 20) return errors;
+      }
+    }
     if (this.materialIds.length !== this.faces.length) errors.push("materialIds length differs from faces length");
     if (this.uvs && this.uvs.length !== this.faces.length) errors.push("uvs length differs from faces length");
     this.faces.forEach((face, f) => {
@@ -175,6 +182,9 @@ export class EditMesh {
         if (face[(i + 1) % face.length] === v) errors.push(`face ${f} repeats vertex ${v} consecutively`);
       }
       if (this.uvs && this.uvs[f] && this.uvs[f].length !== face.length) errors.push(`face ${f} uv count mismatch`);
+      if (this.uvs?.[f]?.some((uv) => !Number.isFinite(uv[0]) || !Number.isFinite(uv[1]))) errors.push(`face ${f} has a non-finite uv`);
+      const slot = this.materialIds[f];
+      if (!Number.isInteger(slot) || slot < 0) errors.push(`face ${f} has invalid material slot ${slot}`);
     });
     return errors;
   }

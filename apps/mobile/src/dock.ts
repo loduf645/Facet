@@ -1,8 +1,11 @@
 // Dock renderer (Phase 4b). Drafted by agy (Antigravity) on machine-1,
 // verified and integrated by Muse.
+import type { IconName } from "./icons";
 export interface DockItem {
   label: string;
-  icon: string;
+  icon: IconName;
+  /** Section heading in the More-tools sheet (overflow items only). */
+  group?: string;
   active?: boolean;
   disabled?: boolean;
   danger?: boolean;
@@ -13,7 +16,7 @@ export function renderDock(
   container: HTMLElement,
   primary: DockItem[],
   overflow: DockItem[],
-  iconFn: (name: string, size?: number) => Element,
+  iconFn: (name: IconName, size?: number) => Element,
   openMore: (items: DockItem[]) => void,
 ): void {
   container.replaceChildren();

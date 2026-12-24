@@ -1,6 +1,6 @@
 # PRD: Facet
 
-Versi 1.0 · Status: rilis stabil 1.0.0 (Android, distribusi GitHub Release; MCP self-host di Cloudflare Workers).
+Versi 0.3 · Status: beta Android berjalan (terakhir beta-43, 22 Des 2026); gelombang rilis 1-5 selesai (friksi MCP, gerbang bukti, modeling inti, Boolean+grup, texture layer+performa) plus perbaikan save/open/export ke Documents/Facet; evaluasi akhir pra-1.0 di `docs/EVALUASI-AKHIR-1.0.md`. Beta **belum ditutup**: `1.0.0` = baseline stabil + rilis/close-beta, dan keputusan menutup beta ada di Qerix setelah tes di HP-nya.
 
 ## 1. Visi
 
@@ -46,7 +46,7 @@ Lihat `ARCHITECTURE.md`. Monorepo pnpm; TypeScript strict; Capacitor 9; Worker +
 
 ## 8. Build, rilis
 
-GitHub Actions (CI, Android release, deploy MCP). Distribusi resmi lewat GitHub Release bertanda tangan; detail di `RELEASE.md`. Ekspor R2 tidak dipakai (mengaktifkannya memaksa kartu kredit/billing); ekspor tetap lokal lewat Share/file.
+GitHub Actions (CI, Android release, deploy MCP). Play Store lewat AAB bertanda tangan + Play App Signing. Detail di `RELEASE.md`. Gerbang rilis (signing, email/URL privasi, Data safety, closed testing, keputusan tutup beta/tag `1.0.0`) milik Qerix. Ekspor R2 **dicabut** dan tidak ditambahkan lagi tanpa diminta Qerix (mengaktifkannya memaksa kartu kredit/billing); ekspor tetap lokal lewat Share/file.
 
 ## 9. Kebutuhan non-fungsional
 
@@ -77,12 +77,12 @@ Lihat `ROADMAP.md`.
 | Risiko | Status | Mitigasi |
 |---|---|---|
 | Build Gradle Android belum pernah dijalankan | terverifikasi 19 Des 2026 (run #4: AAB+APK unsigned terbangun; upload artifact gagal kuota storage Actions) | bebaskan kuota artifact, lalu uji perangkat |
-| Workflow Actions | CI + Android release berjalan; deploy MCP manual per pengguna | — |
+| Workflow Actions belum pernah dijalankan | CI + `android-release.yml` jalan 19 Des 2026; `deploy-mcp.yml` belum | jalankan `deploy-mcp.yml` sekali manual |
 | Performa WebView di perangkat low-end | belum diukur | profiling M1, batas poligon |
 | `.rbxm` di Roblox Studio | hanya diuji oleh pembaca sendiri | uji manual; mode wedge eksperimental |
-| MCP hanya bearer <redacted> | token query ditolak, Origin browser ditolak, rate limit 150 tool-call/menit/sesi, allowBackup=false; OAuth tetap rencana | OAuth di M4 |
+| MCP hanya bearer token | diperkeras 19 Des 2026 (patch GLM: token query ditolak, Origin browser ditolak, rate limit 150 tool-call/menit/sesi, allowBackup=false); OAuth tetap rencana | OAuth di M4 |
 | Animasi: rotasi Euler per komponen (gimbal lock), timeline layar kecil, tidak ada editor kurva | diketahui | quaternion opsional + graph editor di M2b |
 | Animasi glTF diuji hanya lewat struktur JSON sendiri, belum di viewer lain (Blender, three.js editor) | belum diuji | buka hasil ekspor di Blender/gltf-viewer sebelum rilis |
 | Biaya Worker/DO bila sesi banyak | belum dihitung | TTL 3 hari, batas ukuran, rate limit per sesi (19 Des 2026), WAF |
-| Ketahanan sinkronisasi & persistensi | rev-gap reconnect, persistensi DO bergenerasi, idempotency persisten, validasi metadata layer | uji perangkat berkala |
-| Distribusi | GitHub Release saja; Play Store bukan jalur saat ini | lihat RELEASE.md |
+| Temuan diagnosis GLM 19 Des 2026 (P1.2/P1.3/P2.2-P2.4/P3.2/P3.3/P3.5/P3.6/P4.2/P4.3/P4.5/P5.2-P5.6) | diperbaiki di patch GLM 19 Des 2026, lihat docs/IMPLEMENTASI-PATCH-GLM.md; belum terverifikasi di perangkat asli/e2e Worker | uji perangkat + jalankan e2e Worker setelah deploy |
+| Kebijakan Play (akun baru: closed testing, privasi) | eksternal | lihat RELEASE.md |

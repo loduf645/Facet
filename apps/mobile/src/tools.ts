@@ -1,8 +1,9 @@
-import { distance, sub, dot, scale, add, type EditMesh, type Vec3 } from "@facet/core";
+import { distance, sub, dot, scale, add, normalize, rotateAroundAxis, type EditMesh, type Vec3 } from "@facet/core";
+import { applyTransform } from "@facet/engine";
 import { SculptSession } from "@facet/sculpt";
-import { StrokeSession, defaultBrush } from "@facet/texture";
+import { StrokeSession, defaultBrush, seamBridgeWorthIt, uvSeamBreakNeeded } from "@facet/texture";
 import { activeClip, keySelected } from "./anim";
-import { app, edgeKeyOf, run, runBatch, select, selectedObject, setActiveDrag, toast, emit } from "./state";
+import { app, edgeKeyOf, run, runBatch, select, selectedObject, setActiveDrag, toast, emit, undo } from "./state";
 import type { Command } from "@facet/protocol";
 import { decideGesture, type Drag, type Hit, type Viewport, type ViewportHooks } from "./viewport";
 
@@ -101,6 +102,21 @@ export function applyBaseColor(rgb: [number, number, number], faces?: number[]):
   ]).ok;
 }
 
+/** World-space point + normal for a hit on an object (place-on-surface target). */
+export function hitWorld(hit: Hit, obj: { position: Vec3; rotation: Vec3; scale: Vec3 }): { point: Vec3; normal: Vec3 } {
+  const point = applyTransform(hit.localPoint, obj.position, obj.rotation, obj.scale);
+  // Normal matrix for TRS: R * (n / scale), same rotation order as applyTransform.
+  let n: Vec3 = [
+    hit.localNormal[0] / (obj.scale[0] || 1),
+    hit.localNormal[1] / (obj.scale[1] || 1),
+    hit.localNormal[2] / (obj.scale[2] || 1),
+  ];
+  n = rotateAroundAxis(n, [0, 0, 1], obj.rotation[2]);
+  n = rotateAroundAxis(n, [0, 1, 0], obj.rotation[1]);
+  n = rotateAroundAxis(n, [1, 0, 0], obj.rotation[0]);
+  return { point, normal: normalize(n) };
+}
+
 export function createHooks(getViewport: () => Viewport): ViewportHooks {
   return {
     pointerDown(x, y, hit) {
@@ -117,6 +133,39 @@ export function createHooks(getViewport: () => Viewport): ViewportHooks {
     },
 
     tap(_x, _y, hit) {
+      // Place on surface: the next tap on another object's surface is the
+      // target. Empty-space taps keep it armed (orbiting to find the spot
+      // must not cancel); tapping the object itself explains, not places.
+      if (app.placeTargetId) {
+        const placing = app.doc.objects.get(app.placeTargetId);
+        if (!placing) {
+          app.placeTargetId = null;
+        } else if (!hit) {
+          toast(`Tap a surface to place "${placing.name}" on it`);
+          return;
+        } else if (hit.objectId === placing.id) {
+          toast("Tap a different object's surface", "error");
+          return;
+        } else {
+          const target = app.doc.objects.get(hit.objectId);
+          app.placeTargetId = null;
+          if (target) {
+            const { point, normal } = hitWorld(hit, target);
+            // Offset so the object's underside rests on the surface instead
+            // of its origin: align maps local +Y to the normal, so lift by
+            // the origin-to-bottom distance (centre-origin primitives used
+            // to sink half-way in).
+            const minY = Math.min(...placing.mesh.positions.map((p) => p[1]));
+            const offset = Math.max(0, -minY * placing.scale[1]);
+            if (run({ type: "object.placeOnSurface", id: placing.id, point, normal, offset }).ok) {
+              select(placing.id);
+              toast(`Placed "${placing.name}" on "${target.name}" — Undo moves it back`, "info", { actionLabel: "Undo", onAction: undo });
+            }
+          }
+          emit();
+          return;
+        }
+      }
       const selected = app.selectedObject;
       if (app.mode === "object" && app.multiSelectMode) {
         if (!hit) { select(null); return; }
@@ -303,15 +352,86 @@ function paintDrag(vp: Viewport, id: string, first: Hit, x: number, y: number): 
     color: app.paint.color,
     mode: app.paint.erase ? ("erase" as const) : ("paint" as const),
   };
-  const stroke = new StrokeSession(doc, target.layerId, brush);
-  const points: { u: number; v: number }[] = [];
+  const clipUvs = app.doc.objects.get(id)?.mesh.uvs ?? null;
+  let stroke = new StrokeSession(doc, target.layerId, brush, clipUvs);
+  let points: { u: number; v: number; break?: boolean; face?: number }[] = [];
+  // The paintStroke schema caps points at 5000; a long stroke (edge-riding
+  // subdivision adds several points per event) used to blow past it, the
+  // commit was rejected after revert(), and the whole stroke vanished.
+  // Commit in segments instead: revert live pixels, replay the segment
+  // through the engine, start a fresh session on the committed pixels.
+  // A very long stroke becomes a few Undo steps, never a total loss.
+  const SEGMENT_POINTS = 4000;
+  const flushSegment = () => {
+    if (points.length === 0) return;
+    stroke.revert();
+    run({
+      type: "texture.paintStroke",
+      textureId: target.textureId,
+      objectId: id,
+      layerId: target.layerId,
+      points,
+      brush: { size: brush.size, hardness: brush.hardness, opacity: brush.opacity, color: brush.color, mode: brush.mode, spacing: brush.spacing },
+    });
+    points = [];
+    stroke = new StrokeSession(doc, target.layerId, brush, clipUvs);
+    vp.refreshObjectTexture(id);
+  };
   let queued = false;
+  // Last painted face/UV, for the seam test: crossing to a face whose UV
+  // island sits elsewhere must lift the pen, or the brush interpolates a
+  // stray line across the texture (every cube edge is a UV seam).
+  let lastHit: { face: number; uv: [number, number] } | null = null;
+  let penGap = false; // finger left the object (or hit another) mid-stroke
+  // Last UV painted on each face this stroke. Riding an edge alternates
+  // faces per pointer event; without bridging back to a face's last UV,
+  // each seam break is an isolated dab and the edge line comes out dotted.
+  const faceUv = new Map<number, [number, number]>();
 
   const add = (hit: Hit) => {
     if (!hit.uv) return;
-    const p = { u: hit.uv[0], v: hit.uv[1] };
+    const mesh = app.doc.objects.get(id)?.mesh;
+    const seam =
+      lastHit !== null &&
+      mesh !== undefined &&
+      uvSeamBreakNeeded({
+        faces: mesh.faces,
+        uvs: mesh.uvs,
+        prevFace: lastHit.face,
+        nextFace: hit.face,
+        prevUv: lastHit.uv,
+        nextUv: hit.uv,
+        brushSizePx: brush.size,
+        textureWidth: doc.width,
+        textureHeight: doc.height,
+      });
+    if (penGap || seam) {
+      const prevOnFace = faceUv.get(hit.face);
+      if (prevOnFace && seamBridgeWorthIt(prevOnFace, hit.uv, brush.size, doc.width, doc.height, penGap && !seam ? 1 : 4)) {
+        const bridge = { u: prevOnFace[0], v: prevOnFace[1], break: true, face: hit.face };
+        points.push(bridge);
+        stroke.addPoint(bridge);
+        const p = { u: hit.uv[0], v: hit.uv[1], face: hit.face };
+        points.push(p);
+        stroke.addPoint(p);
+        penGap = false;
+        lastHit = { face: hit.face, uv: hit.uv };
+        faceUv.set(hit.face, hit.uv);
+        queueRefresh();
+        if (points.length >= SEGMENT_POINTS) flushSegment();
+        return;
+      }
+    }
+    const p = { u: hit.uv[0], v: hit.uv[1], face: hit.face, ...(penGap || seam ? { break: true } : {}) };
+    penGap = false;
+    lastHit = { face: hit.face, uv: hit.uv };
+    faceUv.set(hit.face, hit.uv);
     points.push(p);
     stroke.addPoint(p);
+    queueRefresh();
+    if (points.length >= SEGMENT_POINTS) flushSegment();
+  };
+  const queueRefresh = () => {
     if (!queued) {
       queued = true;
       requestAnimationFrame(() => {
@@ -328,28 +448,36 @@ function paintDrag(vp: Viewport, id: string, first: Hit, x: number, y: number): 
   }
   add(first);
   setActiveDrag({ objectId: id, kind: "paint" });
+  let lastScreen = { x, y };
 
   return {
     move(x, y) {
       const hit = vp.pick(x, y);
-      if (hit && hit.objectId === id) add(hit);
+      const onObject = hit && hit.objectId === id && hit.uv ? hit : null;
+      // A seam break stamps only the landing point, discarding the whole
+      // in-flight segment — with sparse pointer events that left unpainted
+      // strips along edges and wedges at corners. When the face changes
+      // (or the finger leaves) over a long screen jump, sample the segment
+      // in between so each face gets its share of points up to the edge.
+      // Inserted hits go through add() into points, so engine replay of the
+      // committed stroke stays identical (it never re-picks).
+      const dist = Math.hypot(x - lastScreen.x, y - lastScreen.y);
+      const faceChanged = onObject !== null && lastHit !== null && onObject.face !== lastHit.face;
+      if (dist > 10 && (faceChanged || (onObject === null && lastHit !== null))) {
+        const steps = Math.min(8, Math.ceil(dist / 10));
+        for (let i = 1; i < steps; i++) {
+          const mid = vp.pick(lastScreen.x + ((x - lastScreen.x) * i) / steps, lastScreen.y + ((y - lastScreen.y) * i) / steps);
+          if (mid && mid.objectId === id && mid.uv) add(mid);
+          else if (lastHit) penGap = true;
+        }
+      }
+      lastScreen = { x, y };
+      if (onObject) add(onObject);
+      else if (lastHit) penGap = true; // re-entry starts a new segment, not a line across the gap
     },
     end() {
-      // Commit through the engine command so undo + sync see exactly one
-      // stroke. The live pixels are first restored in the dirty rectangle
-      // only (no full-layer patch scan); the engine replay is then bounded
-      // to the brush area, and its emit refreshes the texture in place —
-      // no geometry/material rebuild on either side of the commit.
-      stroke.revert();
-      if (points.length > 0) {
-        run({
-          type: "texture.paintStroke",
-          textureId: target.textureId,
-          layerId: target.layerId,
-          points,
-          brush: { size: brush.size, hardness: brush.hardness, opacity: brush.opacity, color: brush.color, mode: brush.mode, spacing: brush.spacing },
-        });
-      }
+      // Commit the final segment through the engine (see flushSegment).
+      flushSegment();
       vp.refreshObjectTexture(id);
       setActiveDrag(null);
     },

@@ -17,7 +17,7 @@ claude mcp add --transport http facet https://<worker>.workers.dev/mcp/<sessionI
   --header "Authorization: Bearer <token>"
 ```
 
-Token hanya diterima lewat header `Authorization: Bearer` — token di query string ditolak (tercatat di log proxy/riwayat), dan request berheader `Origin` (browser) ditolak di endpoint MCP. Batas laju: maks 120 `tools/call` per menit per sesi (HTTP 429 bila terlampaui).
+Token hanya diterima lewat header `Authorization: Bearer` — token di query string ditolak (tercatat di log proxy/riwayat), dan request berheader `Origin` (browser) ditolak di endpoint MCP. Batas laju: maks 150 `tools/call` per menit per sesi (batch dihitung per perintah di dalamnya) (HTTP 429 bila terlampaui).
 
 ## Tool
 
@@ -36,6 +36,30 @@ Baca/utilitas: `facet_get_scene`, `facet_get_mesh`, `facet_get_animation` (dafta
 Tool lain (cari lewat `facet_list_tools`): `facet_mirror_object`, `facet_array_object`, `facet_bevel_faces`, `facet_bevel_edges`, `facet_place_on_surface`, `facet_boolean` (union/subtract/intersect dua solid tertutup; hasil menggantikan objek pertama, objek kedua dikonsumsi kecuali `keepOther`), `facet_group_create`/`facet_group_delete`/`facet_group_set_objects` + `facet_groups` (statistik per grup), `facet_texture_add_layer`/`delete_layer`/`move_layer`/`update_layer` (visible/opacity/blend) + `facet_texture_import_image` (base64 RGBA seukuran tekstur, layer baru di atas; terpetakan via UV dan ikut ekspor GLB), `facet_set_keyframes`, `facet_anim_preset`, `facet_preview_animation`, `facet_batch` (atomik, satu undo), `facet_snapshot`, `facet_validate`, `facet_measure`, `facet_get_changes`, `facet_screenshot`, `facet_get_camera`, `facet_set_camera`, `facet_select_object`, `facet_get_selection`, `facet_query_faces`, `facet_pick`, `facet_notify`, `facet_ask`. Beberapa tool (mis. `facet_sculpt_stroke`, `facet_set_camera`, `facet_select_object`, tool tekstur) belum masuk grup mana pun, sehingga tidak muncul di sesi yang dibatasi `?tools=`.
 
 Skema lengkap: `packages/protocol/src/tools.ts` (dikirim otomatis lewat `tools/list`).
+Sesi bisa dibatasi per grup tool lewat query `?tools=read,build,mesh,anim,io`
+pada URL MCP: tool di luar grup tidak muncul di `tools/list` dan ditolak
+bila dipanggil langsung. Catatan jujur: query ini bukan batas otorisasi —
+tokennya sama, jadi siapa pun yang memegang URL+token bisa melepas query-nya.
+Untuk agent yang benar-benar hanya boleh membaca, jangan beri token sesi
+utama. Konteks daftar tool penuh ±85 ribu karakter, jadi batasi grup bila
+klien mendukungnya.
+
+Catatan 1.1.0:
+
+- Rotasi menerima alternatif derajat di lapisan MCP: `rotationDeg` pada
+  `facet_add_object`/`facet_create_mesh`/`facet_transform_object` dan
+  `rotationStepDeg` pada `facet_array_object`. Beri salah satu saja
+  (radian atau derajat); perintah internal tetap radian.
+- `facet_duplicate_object` menerima `ids` (banyak objek, satu undo),
+  `offset`, dan `group:true` (grup yang semua anggotanya ikut diduplikat
+  ikut tersalin; grup parsial tidak). Hasil `{id, ids, groupIds?}`.
+- Hasil extrude/inset/bevel menyertakan `sideFaces` (dinding/ring baru)
+  selain `selectFaces`; `includeSelectFaces:false` mengembalikan hitungan.
+  `facet_weld_vertices` melaporkan `merged` + hitungan sebelum/sesudah.
+- `facet_validate` scene besar berjalan per halaman ±15 ribu face:
+  panggil ulang dengan `nextCursor` dari hasil sebelumnya sampai `null`.
+  Kursor terikat revisi dokumen — edit di tengah halaman membuat kursor
+  kedaluwarsa dan validate harus diulang dari awal.
 
 ## Koordinat & kamera
 

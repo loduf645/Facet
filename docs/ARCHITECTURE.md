@@ -14,7 +14,7 @@ workers/mcp: Worker (router) ─► SessionDO (penulis tunggal, simpan dokumen) 
 ## Prinsip
 
 1. **Satu jalur perubahan.** Semua modifikasi = `Command` (zod di `packages/protocol`). UI, MCP, dan sinkronisasi memakai `FacetDocument.execute`.
-2. **Deterministik.** Perintah yang sama pada dokumen yang sama menghasilkan hasil yang sama di HP dan Worker, jadi sinkronisasi cukup mengirim perintah, bukan state. Kontrak ini mengasumsikan engine JavaScript yang sama kelasnya (V8 di WebView Android dan di Worker): operasi IEEE-754 yang urutannya sama identik, tetapi fungsi transendental/`Math.hypot` boleh beda 1 ULP antar engine — karena itu jalur perintah menghindari `Math.hypot` untuk keputusan ambang (mis. `weldVertices` memakai jarak kuadrat) dan tidak memakai `Math.random`/`Date.now` sebagai input dokumen.
+2. **Deterministik.** Perintah yang sama pada dokumen yang sama menghasilkan hasil yang sama di HP dan Worker, jadi sinkronisasi cukup mengirim perintah, bukan state. Kontrak ini mengasumsikan engine JavaScript yang sama kelasnya (V8 di WebView Android dan di Worker): operasi IEEE-754 yang urutannya sama identik, tetapi fungsi transendental/`Math.hypot` boleh beda 1 ULP antar engine — karena itu jalur perintah menghindari `Math.hypot` untuk keputusan ambang (mis. `weldVertices` memakai jarak kuadrat) dan tidak memakai `Math.random`/`Date.now` sebagai input dokumen (diagnosis GLM P1.3, 19 Des 2026).
 3. **Atomik + undo.** Handler mengembalikan closure `Change` (apply/revert); gagal di tengah = tidak ada perubahan. Batas undo 200.
 4. **Paket murni.** `core/texture/sculpt/io/engine/protocol` tanpa DOM, jalan di Node dan Worker.
 

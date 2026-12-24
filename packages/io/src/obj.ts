@@ -121,6 +121,8 @@ export function importObj(text: string, fallbackName = "Imported"): ImportResult
   const warnings: string[] = [];
   const positions: Vec3[] = [];
   const texcoords: Vec2[] = [];
+  const invalidVerts = new Set<number>();
+  let invalidUv = 0;
 
   interface Group {
     name: string;
@@ -152,12 +154,22 @@ export function importObj(text: string, fallbackName = "Imported"): ImportResult
     if (line === "" || line.startsWith("#")) continue;
     const parts = line.split(/\s+/);
     switch (parts[0]) {
-      case "v":
-        positions.push([parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3])]);
+      case "v": {
+        if (positions.length >= 2_000_000) throw new Error("OBJ file is too large (over 2M vertices)");
+        const p: Vec3 = [parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3])];
+        // Keep index alignment, but faces using a non-finite vertex are
+        // skipped below instead of importing NaN into the document.
+        if (!p.every(Number.isFinite)) invalidVerts.add(positions.length);
+        positions.push(p);
         break;
-      case "vt":
-        texcoords.push([parseFloat(parts[1]), parseFloat(parts[2] ?? "0")]);
+      }
+      case "vt": {
+        if (texcoords.length >= 2_000_000) throw new Error("OBJ file is too large (over 2M texcoords)");
+        const t: Vec2 = [parseFloat(parts[1]), parseFloat(parts[2] ?? "0")];
+        if (!t.every(Number.isFinite)) invalidUv++;
+        texcoords.push(t);
         break;
+      }
       case "o":
       case "g":
         startGroup(parts.slice(1).join(" ") || fallbackName);
@@ -181,13 +193,14 @@ export function importObj(text: string, fallbackName = "Imported"): ImportResult
         for (const token of parts.slice(1)) {
           const [vi, ti] = token.split("/");
           const vIdx = resolve(vi, positions.length);
-          if (vIdx < 0 || vIdx >= positions.length) {
+          if (vIdx < 0 || vIdx >= positions.length || invalidVerts.has(vIdx)) {
             v.length = 0;
             break;
           }
           v.push(vIdx);
           const tIdx = ti ? resolve(ti, texcoords.length) : -1;
-          vt.push(tIdx >= 0 && tIdx < texcoords.length ? tIdx : null);
+          const uvOk = tIdx >= 0 && tIdx < texcoords.length && texcoords[tIdx].every(Number.isFinite);
+          vt.push(uvOk ? tIdx : null);
         }
         // drop consecutive duplicate corners (including wrap-around)
         const cv: number[] = [];
@@ -211,6 +224,8 @@ export function importObj(text: string, fallbackName = "Imported"): ImportResult
     }
   }
   if (skipped > 0) warnings.push(`${skipped} degenerate or invalid face(s) skipped`);
+  if (invalidVerts.size > 0) warnings.push(`${invalidVerts.size} non-finite vertex position(s) in OBJ; faces using them were skipped`);
+  if (invalidUv > 0) warnings.push(`${invalidUv} non-finite texcoord(s) in OBJ were ignored`);
 
   const objects = groups
     .filter((g) => g.faces.length > 0)

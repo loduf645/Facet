@@ -4,6 +4,7 @@ import { IDEMPOTENCY_TTL_MS, PROTOCOL_VERSION, clientMessageSchema, type Operati
 import { bearerToken, randomToken, safeEqual, sha256Hex } from "./crypto";
 import { LIMITS, type Env } from "./env";
 import { IdempotencyCache, RateWindow, handleRpc, toolCallWeight, type McpHost, type RpcResponse } from "./mcp";
+import { deleteSnapshot, listSnapshots, readSnapshot, saveSnapshot, type SnapshotStorage } from "./snapshot";
 
 interface Meta {
   appHash: string;
@@ -20,7 +21,6 @@ interface Meta {
 }
 
 interface OpLogEntry { rev: number; origin: string; kind: string; at: number }
-interface SnapshotMeta { name: string; at: number; rev: number; objects: number; bytes?: number }
 
 interface SocketState {
   authed: boolean;
@@ -261,27 +261,56 @@ export class SessionDO extends DurableObject<Env> {
     };
   }
 
+  private snapshotStorage(): SnapshotStorage {
+    const storage = this.ctx.storage;
+    return {
+      get: ((keyOrKeys: string | string[]) =>
+        Array.isArray(keyOrKeys) ? storage.get(keyOrKeys) : storage.get(keyOrKeys)) as SnapshotStorage["get"],
+      put: ((keyOrEntries: string | Record<string, unknown>, value?: unknown) =>
+        typeof keyOrEntries === "string" ? storage.put(keyOrEntries, value) : storage.put(keyOrEntries)) as SnapshotStorage["put"],
+      delete: (keys) => storage.delete(keys as string[]),
+    };
+  }
+
   private async snapshot(action: string, name?: string): Promise<unknown> {
-    const index = (await this.ctx.storage.get<SnapshotMeta[]>("snapshots")) ?? [];
-    if (action === "list") return { ok: true, snapshots: index };
+    const storage = this.snapshotStorage();
+    if (action === "list") return { ok: true, snapshots: await listSnapshots(storage) };
     if (!name) throw new Error(`snapshot ${action} requires a name`);
     if (action === "save") {
-      const textDoc = this.getDoc().serialize();
-      if (textDoc.length > 1_900_000) throw new Error("Document too large to snapshot");
-      const existing = index.findIndex((s) => s.name === name);
-      if (existing < 0 && index.length >= 20) throw new Error("Snapshot limit reached (20); delete one first");
-      const totalBytes = index.reduce((n, s2) => n + (s2.name === name ? 0 : ((s2 as { bytes?: number }).bytes ?? 0)), 0);
-      if (totalBytes + textDoc.length > 10_000_000) throw new Error("Snapshot storage limit reached (10 MB); delete one first");
-      const entry: SnapshotMeta = { name, at: Date.now(), rev: this.meta!.rev, objects: this.getDoc().objects.size, bytes: textDoc.length };
-      if (existing >= 0) index[existing] = entry; else index.push(entry);
-      await this.ctx.storage.put({ [`snap:${encodeURIComponent(name)}`]: textDoc, snapshots: index });
+      const entry = await saveSnapshot(
+        storage,
+        name,
+        this.getDoc().serialize(),
+        { rev: this.meta!.rev, objects: this.getDoc().objects.size },
+        {
+          maxChars: LIMITS.maxDocumentChars,
+          totalChars: LIMITS.snapshotTotalChars,
+          maxCount: LIMITS.snapshotMaxCount,
+          chunkChars: LIMITS.chunkChars,
+        },
+        sha256Hex,
+      );
       return { ok: true, snapshot: entry };
     }
     if (action === "restore") {
-      await this.snapshot("save", "auto-pre-restore").catch(() => undefined);
-      const textDoc = await this.ctx.storage.get<string>(`snap:${encodeURIComponent(name)}`);
-      if (textDoc === undefined) throw new Error(`No snapshot named "${name}"`);
-      this.doc = FacetDocument.fromText(textDoc);
+      // Load and parse the target first: a typo or corrupt snapshot must not
+      // overwrite the auto-pre-restore backup, and a failed backup must abort
+      // the restore instead of silently replacing the scene with no way back.
+      const textDoc = await readSnapshot(storage, name, sha256Hex);
+      let restored: FacetDocument;
+      try {
+        restored = FacetDocument.fromText(textDoc);
+      } catch (e) {
+        throw new Error(`Snapshot "${name}" is unreadable: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      try {
+        await this.snapshot("save", "auto-pre-restore");
+      } catch (e) {
+        throw new Error(
+          `Restore aborted: could not save the auto-pre-restore backup (${e instanceof Error ? e.message : String(e)}). Delete a snapshot and retry.`,
+        );
+      }
+      this.doc = restored;
       this.doc.resetHistory();
       const meta = this.meta!;
       meta.rev++;
@@ -292,10 +321,7 @@ export class SessionDO extends DurableObject<Env> {
       return { ok: true, restored: name, rev: meta.rev };
     }
     if (action === "delete") {
-      const next = index.filter((s) => s.name !== name);
-      if (next.length === index.length) throw new Error(`No snapshot named "${name}"`);
-      await this.ctx.storage.delete(`snap:${encodeURIComponent(name)}`);
-      await this.ctx.storage.put("snapshots", next);
+      await deleteSnapshot(storage, name);
       return { ok: true, deleted: name };
     }
     throw new Error(`Unknown snapshot action "${action}"`);
@@ -365,10 +391,17 @@ export class SessionDO extends DurableObject<Env> {
       snapshot: (action, name) => this.snapshot(action, name),
       toolGroups: new URL(request.url).searchParams.get("tools")?.split(",").map((g) => g.trim()).filter(Boolean),
       changes: (sinceRev) => this.changes(sinceRev),
+      rev: () => this.meta?.rev ?? 0,
       idempotency: this.idempotency,
     };
 
     if (Array.isArray(body)) {
+      // Cap batch items: without it one body can carry hundreds of thousands
+      // of tools/list items, each expanding to the full tool definitions --
+      // response/CPU amplification that never touches the tool-call limit.
+      if (body.length > 20) {
+        return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "JSON-RPC batch too large: max 20 items" } }, 400);
+      }
       const responses: RpcResponse[] = [];
       for (const item of body) {
         const r = await handleRpc(item, host);

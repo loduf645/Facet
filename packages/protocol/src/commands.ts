@@ -7,7 +7,13 @@ import { z } from "zod";
  * log ends up with the same document.
  */
 
-const vec3 = z.tuple([z.number(), z.number(), z.number()]);
+// Coordinates/deltas are metres in a phone 3D editor. Capping magnitude at
+// 1e6 keeps grid loops (sculpt/weld) terminating and stops finite inputs
+// overflowing to Infinity, which would serialize as null and make the
+// saved document unloadable. 1e6 m is far beyond any real scene here.
+const coord = z.number().min(-1_000_000).max(1_000_000);
+const vec3 = z.tuple([coord, coord, coord]);
+const scaleVec3 = vec3.refine((s) => s.every((v) => Math.abs(v) >= 1e-6), "scale components must be non-zero (a zero component collapses the object)");
 const rgb = z.tuple([z.number().min(0).max(255), z.number().min(0).max(255), z.number().min(0).max(255)]);
 const rgba = z.tuple([z.number().min(0).max(255), z.number().min(0).max(255), z.number().min(0).max(255), z.number().min(0).max(255)]);
 const color01 = z.tuple([z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1)]);
@@ -30,7 +36,7 @@ export const brushSchema = z.object({
 
 export const sculptBrushSchema = z.object({
   type: z.enum(["draw", "smooth", "inflate", "flatten", "pinch"]),
-  radius: z.number().positive().max(1000),
+  radius: z.number().min(1e-6).max(1000),
   strength: z.number().min(0).max(1),
   invert: z.boolean().optional(),
 });
@@ -45,8 +51,8 @@ export const maskSchema = z
     z.object({
       kind: z.literal("gradient"),
       axis: z.enum(["x", "y", "z"]),
-      from: z.number().describe("Coordinate where the weight is 0"),
-      to: z.number().describe("Coordinate where the weight is 1 (smooth in between; may be below from to reverse)"),
+      from: coord.describe("Coordinate where the weight is 0"),
+      to: coord.describe("Coordinate where the weight is 1 (smooth in between; may be below from to reverse)"),
       ...maskCommon,
     }),
     z.object({
@@ -78,23 +84,23 @@ const objectAddShape = {
   subdivisions: z.number().int().min(1).max(128).optional().describe("Quads per side (plane)"),
   position: vec3.optional(),
   rotation: vec3.optional().describe("Initial Euler XYZ rotation in radians"),
-  scale: vec3.optional().describe("Initial scale per axis (non-zero; negative mirrors)"),
+  scale: scaleVec3.optional().describe("Initial scale per axis (non-zero; negative mirrors)"),
 };
 
 const objectAddMeshShape = {
   name: z.string().max(120).optional(),
-  positions: z.array(z.number()).min(9).max(600_000).describe("Flat xyz triples"),
+  positions: z.array(coord).min(9).max(600_000).describe("Flat xyz triples"),
   faces: z.array(z.array(index).min(3).max(64)).min(1).max(200_000).describe("Vertex index lists, counter-clockwise from outside"),
   position: vec3.optional(),
   rotation: vec3.optional().describe("Initial Euler XYZ rotation in radians"),
-  scale: vec3.optional().describe("Initial scale per axis (non-zero; negative mirrors)"),
+  scale: scaleVec3.optional().describe("Initial scale per axis (non-zero; negative mirrors)"),
 };
 
 const objectTransformShape = {
   id,
   position: vec3.optional(),
   rotation: vec3.optional().describe("Euler XYZ in radians"),
-  scale: vec3.optional(),
+  scale: scaleVec3.optional(),
   renderOrder: z.number().int().min(-100).max(100).optional().describe("Draw-order layer; higher renders later"),
 };
 
@@ -134,11 +140,16 @@ export const commandShapes = {
   "object.addMesh": objectAddMeshShape,
   "object.delete": { id },
   "object.rename": { id, name: z.string().min(1).max(120) },
-  "object.duplicate": { id },
+  "object.duplicate": {
+    id: id.optional().describe("Single object to duplicate (give exactly one of id / ids)"),
+    ids: z.array(id).min(1).max(500).optional().describe("Many objects duplicated in one undo step (e.g. a whole car: body + wheels)"),
+    offset: vec3.optional().describe("Shift the copies by this much (default [0,0,0] = same place)"),
+    group: z.boolean().optional().describe("true: also copy groups whose members are all duplicated (partial groups are not copied)"),
+  },
   "object.mirror": {
     id,
     axis: z.enum(["x", "y", "z"]),
-    plane: z.number().optional().describe("Mirror plane coordinate on axis (default 0)"),
+    plane: coord.optional().describe("Mirror plane coordinate on axis (default 0)"),
     live: z.boolean().optional().describe("true: the mirrored copy stays linked and follows every later edit of the source until deleted"),
     apply: z.boolean().optional().describe("true: merge the mirrored geometry into the source object itself (one object, no copy)"),
   },
@@ -171,11 +182,11 @@ export const commandShapes = {
     offset: vec3.describe("Step between copies in metres"),
     rotationStep: vec3.optional().describe("Euler radians added per copy"),
   },
-  "mesh.bevel": { id, faces: faceList, amount: z.number().min(0.01).max(0.9).describe("Fraction toward face centre") },
+  "mesh.bevel": { id, faces: faceList, amount: z.number().min(0.01).max(0.9).describe("Fraction toward face centre"), includeSelectFaces: z.boolean().optional().describe("false returns counts instead of selectFaces/sideFaces lists") },
   "mesh.bevelEdges": {
     id,
     edges: z.array(z.tuple([index, index])).min(1).max(20_000).describe("Vertex index pairs of manifold edges to bevel"),
-    width: z.number().positive().max(10_000).describe("Bevel width in object-local units (clamped to 45% of the shortest incident edge)"),
+    width: z.number().min(1e-6).max(10_000).describe("Bevel width in object-local units (clamped to 45% of the shortest incident edge)"),
     segments: z.number().int().min(1).max(8).optional().describe("Strip segments: 1 = flat chamfer, more = rounded profile (default 1)"),
   },
   "object.transform": objectTransformShape,
@@ -187,14 +198,14 @@ export const commandShapes = {
     id,
     includeRotation: z.boolean().optional().describe("Also bake rotation into the vertices (default true). false bakes scale only"),
   },
-  "mesh.extrude": { id, faces: faceList, distance: z.number().min(-10_000).max(10_000), includeSelectFaces: z.boolean().optional().describe("false returns selectFacesCount instead of the full selectFaces list (saves response size)") },
-  "mesh.inset": { id, faces: faceList, amount: z.number().min(0).max(0.95).describe("Fraction toward the face centre"), includeSelectFaces: z.boolean().optional().describe("false returns selectFacesCount instead of the full selectFaces list (saves response size)") },
-  "mesh.subdivide": { id, faces: optionalFaceList, smooth: z.boolean().optional().describe("Catmull-Clark over the whole mesh"), includeSelectFaces: z.boolean().optional().describe("false returns selectFacesCount instead of the full selectFaces list (saves response size)") },
-  "mesh.loopCut": { id, edge: z.tuple([index, index]), ratio: z.number().min(0.01).max(0.99).optional(), includeSelectFaces: z.boolean().optional().describe("false returns selectFacesCount instead of the full selectFaces list (saves response size)") },
+  "mesh.extrude": { id, faces: faceList, distance: z.number().min(-10_000).max(10_000), includeSelectFaces: z.boolean().optional().describe("false returns counts instead of selectFaces/sideFaces lists (saves response size)") },
+  "mesh.inset": { id, faces: faceList, amount: z.number().min(0).max(0.95).describe("Fraction toward the face centre"), includeSelectFaces: z.boolean().optional().describe("false returns counts instead of selectFaces/sideFaces lists (saves response size)") },
+  "mesh.subdivide": { id, faces: optionalFaceList, smooth: z.boolean().optional().describe("Catmull-Clark over the whole mesh"), includeSelectFaces: z.boolean().optional().describe("false returns counts instead of selectFaces/sideFaces lists (saves response size)") },
+  "mesh.loopCut": { id, edge: z.tuple([index, index]), ratio: z.number().min(0.01).max(0.99).optional(), includeSelectFaces: z.boolean().optional().describe("false returns counts instead of selectFaces/sideFaces lists (saves response size)") },
   "mesh.deleteFaces": { id, faces: faceList },
   "mesh.translateVertices": { id, vertices: z.array(index).min(1).max(600_000), delta: vec3 },
   "mesh.flipNormals": { id, faces: optionalFaceList },
-  "mesh.weld": { id, distance: z.number().positive().max(100) },
+  "mesh.weld": { id, distance: z.number().min(1e-6).max(100) },
   "mesh.repair": {
     id,
     removeDegenerate: z.boolean().optional().describe("Drop zero-area / collapsed faces (default true)"),
@@ -213,7 +224,7 @@ export const commandShapes = {
     id,
     vertices: z.array(index).min(1).max(600_000),
     delta: vec3,
-    radius: z.number().positive().max(10_000).describe("Influence radius in object-local units; vertices farther than this from every selected vertex do not move"),
+    radius: z.number().min(1e-6).max(10_000).describe("Influence radius in object-local units; vertices farther than this from every selected vertex do not move"),
     falloff: z.enum(["smooth", "linear", "sharp", "constant"]).optional().describe("Weight curve (default smooth)"),
     mask: maskSchema.optional(),
   },
@@ -241,8 +252,17 @@ export const commandShapes = {
   "texture.paintStroke": {
     textureId: id,
     layerId: id.optional(),
+    objectId: id.optional().describe("Object being painted; with per-point face, dabs clip to that face's UV island so paint cannot bleed into neighbouring islands"),
     points: z
-      .array(z.object({ u: z.number(), v: z.number(), pressure: z.number().min(0).max(1).optional() }))
+      .array(
+        z.object({
+          u: z.number().min(-1).max(2),
+          v: z.number().min(-1).max(2),
+          pressure: z.number().min(0).max(1).optional(),
+          break: z.boolean().optional().describe("true lifts the pen before this point (no interpolated line from the previous point); use when crossing a UV seam"),
+          face: z.number().int().min(0).optional().describe("Face index on objectId this point was picked on; enables island clipping"),
+        }),
+      )
       .min(1)
       .max(5000),
     brush: brushSchema.optional(),

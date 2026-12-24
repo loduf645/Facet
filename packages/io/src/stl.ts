@@ -32,6 +32,12 @@ export function exportStl(objects: ExportObject[], opts: { baseName?: string } =
 export function importStl(data: Uint8Array, name = "Imported"): ImportResult {
   const warnings: string[] = [];
   const triangles: Vec3[][] = [];
+  let nonFinite = 0;
+  const pushTri = (tri: Vec3[]) => {
+    if (tri.some((p) => !p.every(Number.isFinite))) { nonFinite++; return; }
+    if (triangles.length >= 2_000_000) throw new Error("STL file is too large (over 2M triangles)");
+    triangles.push(tri);
+  };
 
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const binaryCount = data.length >= 84 ? view.getUint32(80, true) : -1;
@@ -45,7 +51,7 @@ export function importStl(data: Uint8Array, name = "Imported"): ImportResult {
         const b = o + k * 12;
         tri.push([view.getFloat32(b, true), view.getFloat32(b + 4, true), view.getFloat32(b + 8, true)]);
       }
-      triangles.push(tri);
+      pushTri(tri);
     }
   } else {
     const text = utf8Decode(data);
@@ -54,9 +60,10 @@ export function importStl(data: Uint8Array, name = "Imported"): ImportResult {
     const verts: Vec3[] = [];
     for (let m = re.exec(text); m; m = re.exec(text)) verts.push([parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3])]);
     if (verts.length % 3 !== 0) warnings.push("ASCII STL vertex count is not a multiple of 3; trailing vertices ignored");
-    for (let i = 0; i + 2 < verts.length; i += 3) triangles.push([verts[i], verts[i + 1], verts[i + 2]]);
+    for (let i = 0; i + 2 < verts.length; i += 3) pushTri([verts[i], verts[i + 1], verts[i + 2]]);
   }
 
+  if (nonFinite > 0) warnings.push(`${nonFinite} triangle(s) with non-finite coordinates skipped`);
   if (triangles.length === 0) return { objects: [], warnings: [...warnings, "No triangles found in STL file"] };
 
   const soup = new EditMesh();

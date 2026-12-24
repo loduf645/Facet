@@ -168,6 +168,71 @@ export function bevelEdges(mesh: EditMesh, edges: [number, number][], width: num
     const b = lerp(ctrl, p1, t);
     return lerp(a, b, t);
   };
+
+  // Strip UVs must live in ONE side's island. Lerping UVs from face F's
+  // island to face G's island (the old behaviour) made the strip's UV
+  // polygon span the atlas: painting the chamfer stamped between islands
+  // or on an unrelated face, and the seam test saw shared F-side UVs and
+  // never broke, so strokes traversed the texture. Instead the strip
+  // extends the chosen side's island outward, perpendicular to the shared
+  // edge in UV space, by the bevel width at that island's texel density;
+  // the other side becomes a clean seam. The extension is shrunk to fit
+  // the gutter (texture border + other islands' bboxes); if nothing fits
+  // it degenerates onto the edge itself rather than overlapping.
+  const islandBbox = mesh.uvs
+    ? mesh.faces.map((_, f) => {
+        const uvs = mesh.uvs![f];
+        return {
+          minU: Math.min(...uvs.map((uv) => uv[0])),
+          maxU: Math.max(...uvs.map((uv) => uv[0])),
+          minV: Math.min(...uvs.map((uv) => uv[1])),
+          maxV: Math.max(...uvs.map((uv) => uv[1])),
+        };
+      })
+    : null;
+  interface StripUvPlan {
+    sideFace: number;
+    frac: number;
+    outerA: Vec2;
+    outerB: Vec2;
+  }
+  const planExtension = (sideFace: number, innerA: CornerPoint, innerB: CornerPoint): StripUvPlan | null => {
+    if (!mesh.uvs || !islandBbox || !innerA.uv || !innerB.uv) return null;
+    const uvA = innerA.uv;
+    const uvB = innerB.uv;
+    const degenerate: StripUvPlan = { sideFace, frac: 0, outerA: uvA, outerB: uvB };
+    const edgeUvLen = Math.hypot(uvB[0] - uvA[0], uvB[1] - uvA[1]);
+    const edgePosLen = distance(positions[innerA.vertex], positions[innerB.vertex]);
+    if (edgeUvLen < 1e-9 || edgePosLen < 1e-9) return degenerate;
+    const need = w * (edgeUvLen / edgePosLen);
+    let perp: Vec2 = [-(uvB[1] - uvA[1]) / edgeUvLen, (uvB[0] - uvA[0]) / edgeUvLen];
+    const sideUvs = mesh.uvs[sideFace];
+    const centroid: Vec2 = [
+      sideUvs.reduce((sum, uv) => sum + uv[0], 0) / sideUvs.length,
+      sideUvs.reduce((sum, uv) => sum + uv[1], 0) / sideUvs.length,
+    ];
+    if (perp[0] * (centroid[0] - uvA[0]) + perp[1] * (centroid[1] - uvA[1]) > 0) perp = [-perp[0], -perp[1]];
+    for (const frac of [1, 0.75, 0.5, 0.35, 0.25]) {
+      const outerA: Vec2 = [uvA[0] + perp[0] * need * frac, uvA[1] + perp[1] * need * frac];
+      const outerB: Vec2 = [uvB[0] + perp[0] * need * frac, uvB[1] + perp[1] * need * frac];
+      const pts = [uvA, uvB, outerA, outerB];
+      const box = {
+        minU: Math.min(...pts.map((q) => q[0])),
+        maxU: Math.max(...pts.map((q) => q[0])),
+        minV: Math.min(...pts.map((q) => q[1])),
+        maxV: Math.max(...pts.map((q) => q[1])),
+      };
+      if (box.minU < -1e-9 || box.minV < -1e-9 || box.maxU > 1 + 1e-9 || box.maxV > 1 + 1e-9) continue;
+      const pad = 0.0015;
+      const hitsOther = islandBbox.some(
+        (b, f) =>
+          f !== sideFace &&
+          box.minU < b.maxU + pad && box.maxU > b.minU - pad && box.minV < b.maxV + pad && box.maxV > b.minV - pad,
+      );
+      if (!hitsOther) return { sideFace, frac, outerA, outerB };
+    }
+    return degenerate;
+  };
   for (const key of selected) {
     const [useF, useG] = edgeFaces.get(key)!;
     const a = useF.from;
@@ -183,23 +248,40 @@ export function bevelEdges(mesh: EditMesh, edges: [number, number][], width: num
     const fB = anchor(faceF, useF.face, b, true);
     const gA = anchor(faceG, useG.face, a, true);
     const gB = anchor(faceG, useG.face, b, false);
-    const profile = (end: number, from: CornerPoint, to: CornerPoint, t: number): CornerPoint => {
-      if (t === 0) return from;
-      if (t === 1) return to;
+    // Pick the side whose island extension fits best (tie: lower face
+    // index, deterministic for replay). UV at profile t stays inside that
+    // side's extension; it never lerps toward the other island.
+    const planF = planExtension(useF.face, fA, fB);
+    const planG = planExtension(useG.face, gA, gB);
+    const plan =
+      planF && planG
+        ? planG.frac > planF.frac || (planG.frac === planF.frac && useG.face < useF.face)
+          ? planG
+          : planF
+        : (planF ?? planG);
+    const stripUv = (t: number, atB: boolean): Vec2 | null => {
+      if (!plan) return null;
+      const inner = plan.sideFace === useF.face ? (atB ? fB.uv : fA.uv) : atB ? gB.uv : gA.uv;
+      const outer = atB ? plan.outerB : plan.outerA;
+      if (!inner) return null;
+      return plan.sideFace === useF.face ? lerpUvPoint(inner, outer, t) : lerpUvPoint(outer, inner, t);
+    };
+    const profile = (end: number, from: CornerPoint, to: CornerPoint, t: number, uv: Vec2 | null): CornerPoint => {
+      if (t === 0) return { vertex: from.vertex, uv };
+      if (t === 1) return { vertex: to.vertex, uv };
       const idx = positions.length;
       positions.push(bezier(positions[from.vertex], mesh.positions[end], positions[to.vertex], t));
-      const uv = from.uv && to.uv ? lerpUvPoint(from.uv, to.uv, t) : null;
       return { vertex: idx, uv };
     };
-    let prevA = profile(a, fA, gA, 0);
-    let prevB = profile(b, fB, gB, 0);
+    let prevA = profile(a, fA, gA, 0, stripUv(0, false));
+    let prevB = profile(b, fB, gB, 0, stripUv(0, true));
     for (let s = 1; s <= seg; s++) {
       const t = s / seg;
-      const curA = profile(a, fA, gA, t);
-      const curB = profile(b, fB, gB, t);
+      const curA = profile(a, fA, gA, t, stripUv(t, false));
+      const curB = profile(b, fB, gB, t, stripUv(t, true));
       const quad = [prevA, curA, curB, prevB];
       outFaces.push(quad.map((p) => p.vertex));
-      outMaterials.push(mesh.materialIds[useF.face]);
+      outMaterials.push(mesh.materialIds[plan?.sideFace ?? useF.face]);
       if (outUvs) outUvs.push(quad.map((p) => p.uv ?? [0, 0]));
       prevA = curA;
       prevB = curB;
@@ -247,9 +329,53 @@ export function bevelEdges(mesh: EditMesh, edges: [number, number][], width: num
       outFaces.push(fill);
       outMaterials.push(material);
       if (outUvs) {
-        // UVs from the average of the loop's known corner UVs is unavailable
-        // here; use the loop centroid in UV space of the first fill vertex.
-        outUvs.push(fill.map(() => [0.5, 0.5] as Vec2));
+        // Single-source UVs near one incident island. The old [0.5, 0.5]
+        // for every corner made the fill sample the texture centre:
+        // painting a corner stamped mid-atlas and the corner stayed bare.
+        // Each loop vertex already carries corner UVs in emitted faces;
+        // take, per vertex, the candidate closest to the first vertex's
+        // first candidate. If any vertex only has far-away candidates the
+        // polygon would span islands again, so fall back to a degenerate
+        // point at the near cluster's average (flat, but local).
+        const candidates = fill.map((v) => {
+          const list: Vec2[] = [];
+          outFaces.forEach((face, f) => {
+            face.forEach((fv, c) => {
+              if (fv === v && outUvs[f]?.[c]) list.push(outUvs[f][c]);
+            });
+          });
+          return list;
+        });
+        const anchor = candidates.find((list) => list.length > 0)?.[0];
+        if (!anchor) {
+          outUvs.push(fill.map(() => [0, 0] as Vec2));
+        } else {
+          const chosen = candidates.map((list) =>
+            list.length
+              ? list.reduce((best, uv) =>
+                  Math.hypot(uv[0] - anchor[0], uv[1] - anchor[1]) < Math.hypot(best[0] - anchor[0], best[1] - anchor[1])
+                    ? uv
+                    : best,
+                )
+              : anchor,
+          );
+          const far = chosen.some((uv) => Math.hypot(uv[0] - anchor[0], uv[1] - anchor[1]) > 0.25);
+          let area2 = 0;
+          chosen.forEach((uv, i) => {
+            const nxt = chosen[(i + 1) % chosen.length];
+            area2 += uv[0] * nxt[1] - nxt[0] * uv[1];
+          });
+          if (far || Math.abs(area2) < 1e-9) {
+            const near = chosen.filter((uv) => Math.hypot(uv[0] - anchor[0], uv[1] - anchor[1]) <= 0.25);
+            const avg: Vec2 = [
+              near.reduce((sum, uv) => sum + uv[0], 0) / near.length,
+              near.reduce((sum, uv) => sum + uv[1], 0) / near.length,
+            ];
+            outUvs.push(fill.map(() => avg));
+          } else {
+            outUvs.push(chosen);
+          }
+        }
       }
     }
   }

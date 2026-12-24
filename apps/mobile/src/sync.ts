@@ -8,7 +8,7 @@ export interface StoredSession extends CreateSessionResponse {
   baseUrl: string;
 }
 
-export type SyncStatus = "offline" | "connecting" | "online";
+export type SyncStatus = "offline" | "connecting" | "online" | "version-mismatch";
 
 /** Handles agent view requests (screenshot/camera/selection); registered by main.ts. */
 export type ViewHandler = (action: string, params: Record<string, unknown>) => unknown;
@@ -156,13 +156,20 @@ export class SyncClient {
     ws.onclose = (e) => {
       if (this.pingTimer) clearInterval(this.pingTimer);
       const wasOnline = this.status === "online";
-      this.setStatus("offline");
+      this.setStatus(e.code === 4002 ? "version-mismatch" : "offline");
       if (wasOnline && !this.stopped && e.code !== 4001 && !(e.code === 1000 && e.reason === "session ended")) {
         toast("Connection to the session lost — retrying. Your edits stay on this phone.", "error");
       }
       if (this.stopped) return;
       if (e.code === 4001) {
         toast("Session rejected (token invalid). Disconnected.", "error");
+        this.stopped = true;
+        return;
+      }
+      if (e.code === 4002) {
+        // Protocol mismatch will never fix itself by retrying: stop and say
+        // what to do instead of sitting on "Offline (retrying)" forever.
+        toast("MCP server is out of date for this app version — deploy/update the Worker, then reopen this sheet.", "error");
         this.stopped = true;
         return;
       }
@@ -220,9 +227,12 @@ export class SyncClient {
           if (useSession) {
             await this.download();
           } else {
-            // Overwrite only if the server is still at the rev we based ours on ;
-            // a 409 makes uploadDocument re-download instead of clobbering newer work.
-            await this.uploadDocument(prevRev);
+            // Keep mine means overwrite the session scene as it stands now:
+            // base the upload on the server's current rev. Basing it on
+            // prevRev (0 on first connect) always 409s and the 409 handler
+            // then downloads the session scene over the local one -- the
+            // exact opposite of the choice the user just made.
+            await this.uploadDocument(msg.rev);
           }
         } else if (localHasContent) {
           await this.uploadDocument(msg.rev);
@@ -259,8 +269,12 @@ export class SyncClient {
         return;
       case "error":
         if (msg.id) this.pending.delete(msg.id);
-        toast(`Session: ${msg.message}`, "error");
-        if (msg.code === "rejected") await this.download();
+        // The 4002 close handler explains version mismatch in plain words.
+        if (msg.code !== "version") toast(`Session: ${msg.message}`, "error");
+        // "invalid" too: a command the server schema rejects (e.g. an older
+        // Worker) was already applied locally, so resync from the server
+        // instead of silently diverging until the next download.
+        if (msg.code === "rejected" || msg.code === "invalid") await this.download();
         return;
       case "pong":
         return;

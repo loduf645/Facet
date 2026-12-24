@@ -57,7 +57,7 @@ function ico(glyph: string, size = 20): HTMLElement {
   else span.textContent = glyph;
   return span;
 }
-function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: boolean; disabled?: boolean; icon?: string; danger?: boolean; className?: string } = {}): HTMLButtonElement {
+function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: boolean; disabled?: boolean; icon?: string; iconName?: IconName; danger?: boolean; className?: string } = {}): HTMLButtonElement {
   return h(
     "button",
     {
@@ -68,7 +68,7 @@ function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: bool
       disabled: !!opts.disabled,
       onclick: (ev: Event) => onclick(ev),
     },
-    opts.icon ? ico(opts.icon) : null,
+    opts.iconName ? h("span", { class: "ico" }, icon(opts.iconName, 22)) : opts.icon ? ico(opts.icon) : null,
     h("span", { text: label }),
   );
 }
@@ -243,6 +243,7 @@ function setMode(mode: Mode): void {
   if (app.mode === "animate" && mode !== "animate") pause();
   app.mode = mode;
   app.loopCutTool = false;
+  app.placeTargetId = null;
   // Paint target is created lazily on the first stroke/Fill/Adjust, so merely
   // opening the Paint tab never changes the model or its material.
   emit();
@@ -681,7 +682,7 @@ function adjustSheet(): void {
     sync();
     body.append(
       h("p", { class: "muted", text: "Changes the colours of the layer you paint on. Undo restores it." }),
-      h("div", { class: "list" }, ...buttons.values()),
+      h("div", { class: "list adjust-ops" }, ...buttons.values()),
       amountRow,
       btn("Apply", () => {
         const cmd: Command = { type: "texture.adjust", textureId: target.textureId, layerId: target.layerId, op, ...(op === "brightness" || op === "contrast" ? { amount } : {}) };
@@ -824,7 +825,7 @@ function syncSheet(): void {
     const jsonConfig = (token: string) => JSON.stringify({ mcpServers: { facet: { type: "http", url: session.mcpUrl, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
 
     body.append(
-      h("p", { class: `status ${sync.status}`, text: sync.status === "online" ? "● Connected" : sync.status === "connecting" ? "● Connecting…" : "● Offline (retrying)" }),
+      h("p", { class: `status ${sync.status}`, text: sync.status === "online" ? "● Connected" : sync.status === "connecting" ? "● Connecting…" : sync.status === "version-mismatch" ? "● Server out of date — update the MCP Worker" : "● Offline (retrying)" }),
       h("p", { class: "muted", text: "Give an AI client the URL and token below. Treat the token like a password: anyone with it can edit this scene." }),
       copy("MCP URL", session.mcpUrl),
       copy("Token", session.agentToken),
@@ -918,6 +919,149 @@ const stripScrollByMode: Partial<Record<Mode, number>> = {};
 let stripMode: Mode | null = null;
 
 
+// ------------------------------------------------------------------ object tools (Wave 2: mirror / array / weld / place)
+
+type Axis = "x" | "y" | "z";
+
+/** Picker row shared by the small tool sheets (same pattern as Deform). */
+function choiceRow<T extends string>(label: string, options: [T, string][], current: () => T, set: (v: T) => void): HTMLButtonElement {
+  const b = h("button", { class: "picker-btn", "aria-haspopup": "dialog", text: `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾` });
+  b.addEventListener("click", async () => {
+    const v = await choiceDialog({ title: label, choices: options.map(([id, l]) => ({ id, label: l })) });
+    if (v) {
+      set(v as T);
+      b.textContent = `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾`;
+    }
+  });
+  return b;
+}
+
+function mirrorSheet(): void {
+  const obj = requireObject();
+  if (!obj) return;
+  let axis: Axis = "x";
+  let mode: "copy" | "live" | "merge" = "copy";
+  let planeAt: "origin" | "object" = "origin";
+  openSheet(`Mirror · ${obj.name}`, (body, close) => {
+    body.append(
+      h("p", { class: "muted", text: "Flip a copy of this object across a flat plane — handy for the other shoe, wing or wheel." }),
+      choiceRow("Mirror across", [["x", "X (left ↔ right)"], ["y", "Y (up ↕ down)"], ["z", "Z (front ↔ back)"]], () => axis, (v) => (axis = v)),
+      choiceRow("Plane", [["origin", "Through the scene centre"], ["object", "Through this object"]], () => planeAt, (v) => (planeAt = v)),
+      choiceRow("Result", [
+        ["copy", "Mirrored copy"],
+        ["live", "Live copy (follows your edits)"],
+        ["merge", "Merge into this object"],
+      ], () => mode, (v) => (mode = v)),
+      btn("Mirror", () => {
+        const plane = planeAt === "object" ? obj.position[{ x: 0, y: 1, z: 2 }[axis]] : 0;
+        const res = run({
+          type: "object.mirror", id: obj.id, axis, plane,
+          ...(mode === "live" ? { live: true } : {}),
+          ...(mode === "merge" ? { apply: true } : {}),
+        });
+        if (!res.ok) return;
+        close();
+        if (mode === "merge") toast(`Mirrored half merged into "${obj.name}" — Undo separates`, "info", { actionLabel: "Undo", onAction: undo });
+        else {
+          const id = (res.result as { id: string }).id;
+          select(id);
+          const overlaps = Math.abs(obj.position[{ x: 0, y: 1, z: 2 }[axis]] - plane) < 0.01;
+          toast(
+            (mode === "live" ? "Live mirror added — it follows edits to the original" : "Mirrored copy added") +
+              (overlaps ? " — it sits exactly on the original, drag it aside" : ""),
+          );
+        }
+      }),
+    );
+  });
+}
+
+function arraySheet(): void {
+  const obj = requireObject();
+  if (!obj) return;
+  let count = 3;
+  let axis: Axis = "x";
+  let spacing = Math.max(0.1, diag() * 0.6);
+  let turnDeg = 0;
+  openSheet(`Array · ${obj.name}`, (body, close) => {
+    body.append(
+      h("p", { class: "muted", text: "Repeat this object in a row — fence posts, windows, stairs. Count includes the original." }),
+      slider("Count", count, 2, 20, 1, (v) => (count = Math.round(v)), (v) => `${Math.round(v)}`),
+      choiceRow("Direction", [["x", "X (sideways)"], ["y", "Y (up)"], ["z", "Z (depth)"]], () => axis, (v) => (axis = v)),
+      slider("Spacing", spacing, 0.05, 5, 0.05, (v) => (spacing = v), (v) => `${v.toFixed(2)} m`),
+      slider("Turn each copy", turnDeg, -180, 180, 5, (v) => (turnDeg = v), (v) => `${Math.round(v)}°`),
+      btn("Create array", () => {
+        const offset: [number, number, number] = [0, 0, 0];
+        offset[{ x: 0, y: 1, z: 2 }[axis]] = spacing;
+        const res = run({
+          type: "object.array", id: obj.id, count, offset,
+          ...(turnDeg !== 0 ? { rotationStep: [0, (turnDeg * Math.PI) / 180, 0] as [number, number, number] } : {}),
+        });
+        if (!res.ok) return;
+        close();
+        const ids = (res.result as { ids: string[] }).ids;
+        select(obj.id);
+        app.multiSelected = new Set(ids);
+        app.multiSelectMode = true;
+        emit();
+        toast(`${count} in a row — Undo removes the copies`, "info", { actionLabel: "Undo", onAction: undo });
+      }),
+    );
+  });
+}
+
+function weldSheet(): void {
+  const obj = requireObject();
+  if (!obj) return;
+  let distance = Math.max(0.001, diag() * 0.01);
+  openSheet(`Weld points · ${obj.name}`, (body, close) => {
+    body.append(
+      h("p", { class: "muted", text: "Merge points that sit almost on top of each other. Fixes cracks and seams in imported models. Too large a distance squashes real detail — Undo brings it back." }),
+      slider("Merge within", distance, 0.001, 0.5, 0.001, (v) => (distance = v), (v) => (v < 0.01 ? `${(v * 1000).toFixed(0)} mm` : `${(v * 100).toFixed(1)} cm`)),
+      btn("Weld", () => void guardLargeMesh(obj, "Weld", () => {
+        const res = run({ type: "mesh.weld", id: obj.id, distance });
+        if (!res.ok) return;
+        const r = res.result as { merged: number; facesBefore: number; facesAfter: number };
+        close();
+        toast(
+          r.merged === 0
+            ? "No points that close together — nothing merged"
+            : `Merged ${r.merged} point${r.merged === 1 ? "" : "s"}${r.facesAfter < r.facesBefore ? `, removed ${r.facesBefore - r.facesAfter} collapsed faces` : ""}`,
+          "info",
+          r.merged ? { actionLabel: "Undo", onAction: undo } : undefined,
+        );
+      })),
+    );
+  });
+}
+
+/** Duplicate the whole selection (one undo step), shifted so copies are visible. */
+function duplicateSelected(): void {
+  const ids = selectedIds();
+  if (ids.length === 0) return;
+  const res = run({ type: "object.duplicate", ids, offset: [Math.max(0.2, diag() * 0.25), 0, 0], group: ids.length > 1 });
+  if (!res.ok) return;
+  const copies = (res.result as { ids: string[] }).ids;
+  select(copies[0]);
+  app.multiSelected = new Set(copies.slice(1));
+  if (copies.length > 1) app.multiSelectMode = true;
+  emit();
+  toast(ids.length > 1 ? `Duplicated ${ids.length} objects` : "Duplicated — copy is selected");
+}
+
+function togglePlaceOnSurface(): void {
+  const obj = requireObject();
+  if (!obj) return;
+  if (app.placeTargetId === obj.id) {
+    app.placeTargetId = null;
+    toast("Place on surface cancelled");
+  } else {
+    app.placeTargetId = obj.id;
+    toast(`Tap another object's surface to place "${obj.name}" on it`);
+  }
+  emit();
+}
+
 function booleanSheet(): void {
   const [aId, bId] = selectedIds();
   const a = aId ? app.doc.objects.get(aId) : undefined;
@@ -980,17 +1124,21 @@ function renderStrip(vp: Viewport): void {
       { label: "Transform", icon: "transform", disabled: need, onTap: transformSheet },
       { label: "Material", icon: "material", disabled: need, onTap: materialSheet },
       { label: "Frame", icon: "frame", onTap: () => vp.frame() },
-      ...(selectedIds().length === 2 ? [{ label: "Boolean", icon: "duplicate", onTap: booleanSheet }] : []),
-      ...(selectedIds().length >= 2 ? [{ label: `Group (${selectedIds().length})`, icon: "duplicate", onTap: async () => {
+      ...(selectedIds().length === 2 ? [{ label: "Boolean", icon: "boolean", onTap: booleanSheet } satisfies DockItem] : []),
+      ...(selectedIds().length >= 2 ? [{ label: `Group (${selectedIds().length})`, icon: "group", onTap: async () => {
         const name = await promptDialog({ title: "Group name", value: "Group", maxLength: 120 });
         if (name?.trim() && run({ type: "group.create", name: name.trim().slice(0, 120), objectIds: selectedIds() }).ok) toast(`Group "${name.trim()}" created`);
-      } }] : []),
+      } } satisfies DockItem] : []),
       { label: selectedIds().length > 1 ? `Delete (${selectedIds().length})` : "Delete", icon: "trash", disabled: need, danger: true, onTap: () => {
         if (!obj) return;
         const ids = selectedIds();
         const label = ids.length > 1 ? `${ids.length} objects` : `"${obj.name}"`;
+        // Live mirror copies first: deleting a source also removes its
+        // copies, so source-first order made the copy's delete fail the batch.
+        const ordered = [...ids].sort((a, b) =>
+          Number(Boolean(app.doc.objects.get(b)?.mirrorOf)) - Number(Boolean(app.doc.objects.get(a)?.mirrorOf)));
         const ok = ids.length > 1
-          ? runBatch(ids.map((id) => ({ type: "object.delete", id }) as Command)).ok
+          ? runBatch(ordered.map((id) => ({ type: "object.delete", id }) as Command)).ok
           : run({ type: "object.delete", id: obj.id }).ok;
         if (ok) {
           select(null);
@@ -1000,25 +1148,52 @@ function renderStrip(vp: Viewport): void {
       } },
     ];
     const overflow: DockItem[] = [
-      { label: app.multiSelectMode ? "Select multiple: ON" : "Select multiple", icon: "duplicate", active: app.multiSelectMode, onTap: () => { app.multiSelectMode = !app.multiSelectMode; if (!app.multiSelectMode) app.multiSelected = new Set(); emit(); } },
-      { label: "Groups…", icon: "duplicate", onTap: groupsSheet },
-      { label: "Unwrap UVs", icon: "unwrap", disabled: need, onTap: unwrapSheet },
-      { label: "Center origin", icon: "frame", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "center" }) },
-      { label: "Origin to bottom", icon: "frame", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "bottom" }) },
-      { label: "Apply transform", icon: "transform", disabled: need, onTap: () => obj && run({ type: "object.applyTransform", id: obj.id }) },
-      { label: "Pack UVs", icon: "unwrap", disabled: need, onTap: packObjectUVs },
-      { label: "Repair mesh", icon: "smooth", disabled: need, onTap: repairObject },
-      { label: "Decimate…", icon: "smooth", disabled: need, onTap: decimateSheet },
-      { label: "Deform…", icon: "transform", disabled: need, onTap: deformSheet },
-      { label: "Smooth", icon: "smooth", disabled: need, onTap: () => obj && void guardLargeMesh(obj, "Smooth", () => run({ type: "mesh.subdivide", id: obj.id, smooth: true }), triangleCount(obj.mesh.faces) * 4) },
-      { label: "Duplicate", icon: "duplicate", disabled: need, onTap: () => obj && run({ type: "object.duplicate", id: obj.id }) },
-      { label: "Rename", icon: "rename", disabled: need, onTap: async () => {
+      { label: app.multiSelectMode ? "Select multiple: ON" : "Select multiple", icon: "select-multi", group: "Selection", active: app.multiSelectMode, onTap: () => { app.multiSelectMode = !app.multiSelectMode; if (!app.multiSelectMode) app.multiSelected = new Set(); emit(); } },
+      { label: "Groups…", icon: "group", group: "Selection", onTap: groupsSheet },
+      { label: selectedIds().length > 1 ? `Duplicate (${selectedIds().length})` : "Duplicate", icon: "duplicate", group: "Object", disabled: need, onTap: duplicateSelected },
+      { label: "Mirror…", icon: "mirror", group: "Object", disabled: need, onTap: mirrorSheet },
+      { label: "Array…", icon: "array", group: "Object", disabled: need, onTap: arraySheet },
+      { label: app.placeTargetId ? "Place on surface: ON" : "Place on surface", icon: "place", group: "Object", active: !!app.placeTargetId, disabled: need, onTap: togglePlaceOnSurface },
+      { label: "Rename", icon: "rename", group: "Object", disabled: need, onTap: async () => {
         const name = obj && (await promptDialog({ title: "Object name", value: obj.name, maxLength: 120 }));
         if (obj && name?.trim()) run({ type: "object.rename", id: obj.id, name: name.trim().slice(0, 120) });
       } },
+      { label: "Center origin", icon: "origin", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "center" }) },
+      { label: "Origin to bottom", icon: "origin-bottom", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "bottom" }) },
+      { label: "Apply transform", icon: "transform", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.applyTransform", id: obj.id }) },
+      { label: "Repair mesh", icon: "repair", group: "Mesh", disabled: need, onTap: repairObject },
+      { label: "Weld points…", icon: "weld", group: "Mesh", disabled: need, onTap: weldSheet },
+      { label: "Decimate…", icon: "decimate", group: "Mesh", disabled: need, onTap: decimateSheet },
+      { label: "Deform…", icon: "deform", group: "Mesh", disabled: need, onTap: deformSheet },
+      { label: "Smooth", icon: "smooth", group: "Mesh", disabled: need, onTap: () => obj && void guardLargeMesh(obj, "Smooth", () => run({ type: "mesh.subdivide", id: obj.id, smooth: true }), triangleCount(obj.mesh.faces) * 4) },
+      { label: "Unwrap UVs", icon: "unwrap", group: "UV", disabled: need, onTap: unwrapSheet },
+      { label: "Pack UVs", icon: "pack", group: "UV", disabled: need, onTap: packObjectUVs },
     ];
-    renderDock(strip, dock, overflow, (n, sz) => icon(n as IconName, sz), (more) =>
-      openSheet("More tools", (body, close) => body.append(h("div", { class: "list menu-grid" }, ...more.map((m) => btn(m.label, () => (close(), m.onTap()), { disabled: m.disabled, danger: m.danger }))))),
+    renderDock(strip, dock, overflow, (n, sz) => icon(n, sz), (more) =>
+      openSheet("More tools", (body, close) => {
+        // Grouped icon tiles: the overflow items always carried icons, the
+        // old sheet just never rendered them (plain text boxes, no groups).
+        const groups = new Map<string, DockItem[]>();
+        for (const m of more) groups.set(m.group ?? "Tools", [...(groups.get(m.group ?? "Tools") ?? []), m]);
+        for (const [group, items] of groups) {
+          body.append(
+            h("h3", { class: "menu-group", text: group }),
+            h(
+              "div",
+              { class: "list menu-grid" },
+              ...items.map((m) =>
+                btn(m.label, () => (close(), m.onTap()), {
+                  iconName: m.icon,
+                  active: m.active,
+                  disabled: m.disabled,
+                  danger: m.danger,
+                  className: "menu-tile",
+                }),
+              ),
+            ),
+          );
+        }
+      }),
     );
     strip.scrollLeft = scrollLeft;
     return;
@@ -1059,17 +1234,19 @@ function renderStrip(vp: Viewport): void {
         h("div", { class: "strip-slider" }, slider("Amount", app.amount, 0.02, 1, 0.01, (v) => (app.amount = v), undefined, true, undefined, "Bevel width")),
       );
     } else items.push(
-      btn("Extrude", () => obj && n > 0 && run({ type: "mesh.extrude", id: obj.id, faces: [...app.selectedFaces], distance: app.amount * diag() * 0.5 }), { icon: "⬆", disabled: need || n === 0 }),
-      btn("Inset", () => obj && n > 0 && run({ type: "mesh.inset", id: obj.id, faces: [...app.selectedFaces], amount: Math.min(0.9, app.amount) }), { icon: "◱", disabled: need || n === 0 }),
+      btn("Extrude", () => { if (obj && n > 0 && run({ type: "mesh.extrude", id: obj.id, faces: [...app.selectedFaces], distance: app.amount * diag() * 0.5 }).ok) app.selectedEdges = new Set(); }, { icon: "⬆", disabled: need || n === 0 }),
+      btn("Inset", () => { if (obj && n > 0 && run({ type: "mesh.inset", id: obj.id, faces: [...app.selectedFaces], amount: Math.min(0.9, app.amount) }).ok) app.selectedEdges = new Set(); }, { icon: "◱", disabled: need || n === 0 }),
+      btn("Bevel", () => { if (obj && n > 0 && run({ type: "mesh.bevel", id: obj.id, faces: [...app.selectedFaces], amount: Math.min(0.9, Math.max(0.01, app.amount)) }).ok) app.selectedEdges = new Set(); }, { iconName: "bevel", disabled: need || n === 0 }),
       btn("Subdivide", () => {
         if (!obj) return;
         const total = triangleCount(obj.mesh.faces);
         const targeted = faces ? faces.reduce((sum, f) => sum + Math.max(0, (obj.mesh.faces[f]?.length ?? 2) - 2), 0) : total;
-        void guardLargeMesh(obj, "Subdivide", () => run({ type: "mesh.subdivide", id: obj.id, faces }), total + targeted * 3);
+        void guardLargeMesh(obj, "Subdivide", () => { if (run({ type: "mesh.subdivide", id: obj.id, faces }).ok) { app.selectedEdges = new Set(); emit(); } }, total + targeted * 3);
       }, { icon: "▦", disabled: need }),
       btn("Loop cut", () => ((app.loopCutTool = !app.loopCutTool), emit()), { icon: "┿", active: app.loopCutTool, disabled: need }),
       btn("Delete faces", () => {
         if (obj && n > 0 && run({ type: "mesh.deleteFaces", id: obj.id, faces: [...app.selectedFaces] }).ok) {
+          app.selectedEdges = new Set();
           hapticTick();
           toast(`Deleted ${n} face${n === 1 ? "" : "s"}`, "info", { actionLabel: "Undo", onAction: undo });
         }
@@ -1323,7 +1500,7 @@ export function initUi(vp: Viewport): void {
     if (shouldRebuild(lastTopSig, topSig)) { lastTopSig = topSig; renderTop(); }
     if (shouldRebuild(lastTabsSig, tabsSig)) { lastTabsSig = tabsSig; renderTabs(); }
     if (shouldRebuild(lastStripSig, stripSig)) { lastStripSig = stripSig; renderStrip(vp); }
-    const nextHint = hintText(app.mode, !!selectedObject(), app.doc.objects.size > 0, selectedObject()?.name, app.moveTool, app.loopCutTool, app.selectKind, app.multiSelectMode);
+    const nextHint = hintText(app.mode, !!selectedObject(), app.doc.objects.size > 0, selectedObject()?.name, app.moveTool, app.loopCutTool, app.selectKind, app.multiSelectMode, !!app.placeTargetId);
     if (hint.textContent !== nextHint) hint.textContent = nextHint;
     hint.classList.toggle("hidden", false);
     if (region && focusKey && document.activeElement === document.body) {

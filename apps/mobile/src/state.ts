@@ -20,6 +20,8 @@ export interface AppState {
   selectedEdges: Set<string>;
   moveTool: boolean;
   loopCutTool: boolean;
+  /** Object waiting for a surface tap (Place on surface), or null. */
+  placeTargetId: string | null;
   /** Fraction of the object's size used by extrude / inset. */
   amount: number;
   sculpt: { type: SculptKind; radius: number; strength: number; invert: boolean; symmetry: boolean };
@@ -41,6 +43,7 @@ export const app: AppState = {
   selectedEdges: new Set(),
   moveTool: true,
   loopCutTool: false,
+  placeTargetId: null,
   amount: 0.25,
   sculpt: { type: "draw", radius: 0.3, strength: 0.5, invert: false, symmetry: false },
   paint: { color: [230, 60, 60], size: 48, hardness: 0.7, opacity: 1, erase: false, layerId: null },
@@ -119,7 +122,8 @@ export function run(cmd: Command): ExecuteResult {
     return res;
   }
   app.sync?.sendOp({ kind: "cmd", cmd });
-  const result = res.result as { selectFaces?: number[] } | undefined;
+  const result = res.result as { selectFaces?: number[]; uvCleared?: boolean } | undefined;
+  if (result?.uvCleared) toast("UVs were cleared by this edit — texture won't show until you Unwrap again", "error");
   if (result?.selectFaces) app.selectedFaces = new Set(result.selectFaces);
   else if (cmd.type.startsWith("mesh.") && cmd.type !== "mesh.translateVertices") {
     app.selectedFaces = new Set();

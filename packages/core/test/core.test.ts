@@ -135,8 +135,9 @@ describe("primitives", () => {
 describe("extrude / inset", () => {
   it("extruding the top face of a cube stays watertight and adds area*distance of volume", () => {
     const cube = createCube(1);
-    const { mesh, faces } = extrudeFaces(cube, [4], 1);
+    const { mesh, faces, sideFaces } = extrudeFaces(cube, [4], 1);
     expect(faces).toEqual([4]);
+    expect(sideFaces).toEqual([6, 7, 8, 9]); // four new walls around the top face
     expect(mesh.validate()).toEqual([]);
     expect(isWatertight(mesh)).toBe(true);
     expect(mesh.faceCount).toBe(10);
@@ -147,7 +148,8 @@ describe("extrude / inset", () => {
 
   it("extruding a region leaves no orphan vertices", () => {
     const plane = createPlane(3, 3);
-    const { mesh } = extrudeFaces(plane, [4], 0.5); // centre cell
+    const { mesh, sideFaces } = extrudeFaces(plane, [4], 0.5); // centre cell
+    expect(sideFaces).toHaveLength(4);
     expect(mesh.validate()).toEqual([]);
     expect(mesh.vertexCount).toBe(16 + 4);
     expect(mesh.faceCount).toBe(9 + 4);
@@ -162,8 +164,9 @@ describe("extrude / inset", () => {
   });
 
   it("insets a face without changing the volume", () => {
-    const { mesh, faces } = insetFaces(createCube(1), [4], 0.3);
+    const { mesh, faces, sideFaces } = insetFaces(createCube(1), [4], 0.3);
     expect(faces).toEqual([4]);
+    expect(sideFaces).toEqual([6, 7, 8, 9]); // ring quads between boundary and inner face
     expect(isWatertight(mesh)).toBe(true);
     expect(mesh.faceCount).toBe(10);
     expect(mesh.vertexCount).toBe(12);

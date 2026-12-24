@@ -13,7 +13,10 @@ export type IconName =
   | "play" | "pause" | "skip-start" | "skip-end" | "key"
   | "gear" | "erase" | "fill" | "draw" | "inflate"
   | "flatten" | "pinch" | "invert" | "extrude" | "inset"
-  | "subdivide" | "loopcut" | "flip" | "select-all" | "clear";
+  | "subdivide" | "loopcut" | "flip" | "select-all" | "clear"
+  | "boolean" | "group" | "select-multi" | "origin" | "origin-bottom"
+  | "pack" | "repair" | "decimate" | "deform"
+  | "mirror" | "array" | "place" | "weld" | "bevel";
 
 const PATHS: Record<IconName, string> = {
   // Modes
@@ -72,6 +75,21 @@ const PATHS: Record<IconName, string> = {
   flip: '<path d="M12 3v18" stroke-dasharray="3 2.5"/><path d="M9 7 4 12l5 5Z"/><path d="m15 7 5 5-5 5Z"/>',
   "select-all": '<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3.5 2.5"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5"/>',
   clear: '<circle cx="12" cy="12" r="8.5"/><path d="m6.5 6.5 11 11"/>',
+  // More-tools menu (each tool gets its own mark; no shared placeholders)
+  boolean: '<circle cx="9" cy="12" r="6"/><circle cx="15" cy="12" r="6"/>',
+  group: '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="8" y="13" width="8" height="8" rx="1.5"/>',
+  "select-multi": '<rect x="3" y="4.5" width="5.5" height="5.5" rx="1"/><path d="m4.3 7.2 1.4 1.4 2.3-2.6"/><path d="M12 7.2h9"/><rect x="3" y="14" width="5.5" height="5.5" rx="1"/><path d="M12 16.8h9"/>',
+  origin: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4"/>',
+  "origin-bottom": '<path d="M3 20.5h18"/><circle cx="12" cy="16.5" r="2.6"/><path d="M12 3v7.5M8.5 7 12 10.5 15.5 7"/>',
+  pack: '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/>',
+  repair: '<path d="M14.7 6.3a4.6 4.6 0 0 0-6.1 6.1L3 18l3 3 5.6-5.6a4.6 4.6 0 0 0 6.1-6.1L14 13l-3-3 3.7-3.7Z"/>',
+  decimate: '<path d="M12 3.5 20.5 20h-17Z"/><path d="M12 3.5V20M3.5 20 12 11.5 20.5 20"/>',
+  deform: '<path d="M4 4.5c5.3 2.7 10.7 2.7 16 0v15c-5.3-2.7-10.7-2.7-16 0Z"/><path d="M4 12c5.3 2.7 10.7 2.7 16 0M12 5.8v12.4"/>',
+  mirror: '<path d="M12 3v18" stroke-dasharray="3 2.5"/><path d="M9.5 6 4 12l5.5 6Z"/><path d="m14.5 6 5.5 6-5.5 6Z"/>',
+  array: '<rect x="3" y="9" width="5" height="5" rx="1"/><rect x="10" y="9" width="5" height="5" rx="1"/><rect x="17" y="9" width="5" height="5" rx="1" opacity=".45"/><path d="M5.5 5.5h13M16 3l2.5 2.5L16 8"/>',
+  place: '<path d="M12 2.8 16.5 9h-9Z"/><path d="M12 9v3.5M9.8 10.8 12 13l2.2-2.2"/><path d="M3 17c3-2.2 6-2.2 9 0s6 2.2 9 0"/><path d="M3 21c3-2.2 6-2.2 9 0s6 2.2 9 0" opacity=".5"/>',
+  weld: '<circle cx="8.5" cy="14.5" r="5"/><circle cx="15.5" cy="14.5" r="5"/><path d="M12 2.5v3M8.8 4l1.4 2.6M15.2 4l-1.4 2.6"/>',
+  bevel: '<path d="M5 4h9l6 6v10H5Z"/><path d="M14 4v6h6"/>',
 };
 
 const SVG_NS = "http://www.w3.org/2000/svg";

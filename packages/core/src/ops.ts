@@ -6,6 +6,8 @@ import { buildTopology } from "./topology";
 export interface OpResult {
   mesh: EditMesh;
   faces: number[];
+  /** New side/ring faces the operation created around `faces` (extrude walls, inset/bevel ring). */
+  sideFaces?: number[];
 }
 
 function uniqueFaces(mesh: EditMesh, ids: number[]): number[] {
@@ -79,20 +81,21 @@ export function extrudeFaces(mesh: EditMesh, faceIds: number[], distance: number
     }
   }
 
+  const sideFaces: number[] = [];
   for (const f of sel) {
     const face = mesh.faces[f];
     for (let i = 0; i < face.length; i++) {
       const a = face[i];
       const b = face[(i + 1) % face.length];
       if (edgeUse.get(edgeKey(a, b)) === 1) {
-        m.addFace([a, b, moved.get(b)!, moved.get(a)!], mesh.materialIds[f]);
+        sideFaces.push(m.addFace([a, b, moved.get(b)!, moved.get(a)!], mesh.materialIds[f]));
       }
     }
     m.faces[f] = face.map((v) => moved.get(v)!);
   }
 
-  removeUnusedVertices(m);
-  return { mesh: m, faces: sel };
+  removeUnusedVertices(m); // remaps vertices only; face indices stay valid
+  return { mesh: m, faces: sel, sideFaces };
 }
 
 /**
@@ -104,17 +107,18 @@ export function insetFaces(mesh: EditMesh, faceIds: number[], amount: number): O
   const t = Math.min(0.95, Math.max(0, amount));
   const m = mesh.clone();
   m.uvs = null;
+  const sideFaces: number[] = [];
   for (const f of sel) {
     const face = mesh.faces[f];
     const c = mesh.faceCentroid(f);
     const inner = face.map((v) => m.addVertex(lerp(mesh.positions[v], c, t)));
     for (let i = 0; i < face.length; i++) {
       const j = (i + 1) % face.length;
-      m.addFace([face[i], face[j], inner[j], inner[i]], mesh.materialIds[f]);
+      sideFaces.push(m.addFace([face[i], face[j], inner[j], inner[i]], mesh.materialIds[f]));
     }
     m.faces[f] = inner;
   }
-  return { mesh: m, faces: sel };
+  return { mesh: m, faces: sel, sideFaces };
 }
 
 /** Splits each selected n-gon into n quads (simple subdivision, positions are not smoothed). */

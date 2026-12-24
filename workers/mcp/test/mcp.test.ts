@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FacetDocument } from "@facet/engine";
 import { toolDefinitions } from "@facet/protocol";
-import { IdempotencyCache, RateWindow, handleRpc, SERVER_INFO, TOOL_GROUPS, toolCallWeight, type McpHost } from "../src/mcp";
+import { IdempotencyCache, RateWindow, handleRpc, SERVER_INFO, TOOL_GROUPS, toolCallWeight, validatePage, type McpHost } from "../src/mcp";
 import { isAllowedSessionOrigin } from "../src/origin";
 
 function hostWith(view: McpHost["view"], idempotency = new IdempotencyCache(3_600_000)): McpHost {
@@ -23,6 +23,7 @@ function hostWith(view: McpHost["view"], idempotency = new IdempotencyCache(3_60
     documentReplaced: () => {},
     view,
     snapshot: async (action, name) => ({ ok: true, action, name }),
+    rev: () => 3,
     changes: (sinceRev) => ({ rev: 3, changes: [{ rev: 3, origin: "app", kind: "object.add", at: 0 }].filter((c) => c.rev > sinceRev), truncated: false }),
     idempotency,
   };
@@ -511,5 +512,52 @@ describe("session-creation Origin gate (audit 7.9)", () => {
     ]) {
       expect(isAllowedSessionOrigin(origin), origin).toBe(false);
     }
+  });
+});
+
+describe("facet_validate paging", () => {
+  const objs = (counts: number[]) => counts.map((n, i) => ({ id: `o${i + 1}`, mesh: { faces: Array.from({ length: n }, () => [0, 1, 2]) } }));
+
+  it("pages by face budget and ends with a null cursor", () => {
+    const all = objs([10, 10, 10, 5]);
+    const p1 = validatePage(all, undefined, 7, 25);
+    expect(p1.ok && p1.page.map((o) => o.id)).toEqual(["o1", "o2"]);
+    const p2 = validatePage(all, p1.ok ? p1.nextCursor! : "", 7, 25);
+    expect(p2.ok && p2.page.map((o) => o.id)).toEqual(["o3", "o4"]);
+    expect(p2.ok && p2.nextCursor).toBeNull();
+  });
+
+  it("a single object over budget still gets its own page", () => {
+    const all = objs([100, 5]);
+    const p1 = validatePage(all, undefined, 1, 25);
+    expect(p1.ok && p1.page.map((o) => o.id)).toEqual(["o1"]);
+    const p2 = validatePage(all, p1.ok ? p1.nextCursor! : "", 1, 25);
+    expect(p2.ok && p2.page.map((o) => o.id)).toEqual(["o2"]);
+    expect(p2.ok && p2.nextCursor).toBeNull();
+  });
+
+  it("rev guard: edits between pages and bad cursors restart cleanly", () => {
+    const all = objs([10, 10, 10]);
+    const p1 = validatePage(all, undefined, 7, 15);
+    const cursor = p1.ok ? p1.nextCursor! : "";
+    expect(validatePage(all, cursor, 8, 15).ok).toBe(false); // scene changed
+    expect(validatePage(all, "not-a-cursor", 7, 15).ok).toBe(false);
+    expect(validatePage([{ id: "zz", mesh: { faces: [[0, 1, 2]] } }], cursor, 7, 15).ok).toBe(false); // cursor object gone
+  });
+
+  it("tool call returns rev, nextCursor and page stats; objectId+cursor is an error", async () => {
+    const host = hostWith(async () => ({}));
+    const res = await call("facet_validate", {}, host);
+    const text = (res?.result as { content: { text: string }[] }).content[0].text;
+    const parsed = JSON.parse(text);
+    expect(parsed.rev).toBe(3);
+    expect(parsed.nextCursor).toBeNull();
+    expect(parsed.page).toMatchObject({ objects: 1, objectsTotal: 1, faces: 6, facesTotal: 6 });
+    for (const cursor of ["", null]) {
+      const first = await call("facet_validate", { cursor }, host);
+      expect((first?.result as { isError?: boolean }).isError).toBeFalsy();
+    }
+    const bad = await call("facet_validate", { objectId: "o1", cursor: "x" }, host);
+    expect((bad?.result as { isError?: boolean }).isError).toBe(true);
   });
 });

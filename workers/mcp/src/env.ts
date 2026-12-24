@@ -27,4 +27,7 @@ export const LIMITS = {
   idempotencyMaxEntries: 128,
   /** Document chunk size in storage (stays well under the 2 MiB value limit even for UTF-8). */
   chunkChars: 500_000,
+  /** Snapshots per session, and their total size in characters (chunked like the document). */
+  snapshotMaxCount: 20,
+  snapshotTotalChars: 50_000_000,
 } as const;

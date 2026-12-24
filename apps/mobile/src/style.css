@@ -69,8 +69,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .slider output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
 input[type="range"] { width: 100%; height: 30px; accent-color: var(--c); }
 
-.toast { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(64px + var(--safe-bottom) + 130px); max-width: 90vw; padding: 10px 14px; border-radius: 12px; background: #2d3340; color: var(--text); box-shadow: 0 6px 20px rgba(0,0,0,.5); font-size: 14px; z-index: 30; }
-#toasts { position: absolute; inset: 0; pointer-events: none; z-index: 30; }
+.toast { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(64px + var(--safe-bottom) + 130px); max-width: 90vw; padding: 10px 14px; border-radius: 12px; background: #2d3340; color: var(--text); box-shadow: 0 6px 20px rgba(0,0,0,.5); font-size: 14px; z-index: 19; }
+#toasts { position: absolute; inset: 0; pointer-events: none; z-index: 19; }
 .toast.error { background: #5a2323; }
 .toast + .toast { margin-bottom: 52px; }
 
@@ -305,4 +305,57 @@ body.guide-active #hint { display: none !important; }
   .sheet .list.menu-grid .btn { flex-direction: row; justify-content: flex-start; gap: 8px;
     min-height: 44px; padding: 6px 12px; font-size: 13px; text-align: left; }
   .sheet .muted.small { margin: 6px 0 0; }
+}
+
+/* 1.0.1: More-tools grouped icon tiles. Portrait 3 columns icon-over-label;
+   landscape 4 compact columns so all groups fit short screens without the
+   scroll-ghosting the old 2-column text grid was avoiding. */
+.sheet { padding-left: calc(var(--safe-left) + 16px); padding-right: calc(var(--safe-right) + 16px); }
+.sheet h3.menu-group { margin: 14px 0 6px; }
+.sheet h3.menu-group:first-child { margin-top: 4px; }
+.sheet .list.menu-grid { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+/* Grid tiles are siblings: the sheet list rule (.btn + .btn margin-top)
+   added 8px to every tile after the first, inflating each grid row and
+   pushing More tools into scroll (and its WebView ghosting) in landscape. */
+.sheet .list.menu-grid .btn + .btn { margin-top: 0; }
+/* Hide-UI eye floated over sheet tiles (z 60); sheets own the screen. */
+body:has(.backdrop) .hide-ui-btn { display: none; }
+/* Strip labels ("1 edge") were squeezed into the Amount slider. */
+#strip > span { flex: 0 0 auto; white-space: nowrap; }
+.sheet .list.menu-grid .btn.menu-tile {
+  flex-direction: column; justify-content: center; gap: 5px; margin: 0;
+  min-height: 64px; padding: 8px 6px; font-size: 12px; line-height: 1.2;
+  text-align: center; width: 100%;
+}
+.sheet .list.menu-grid .btn.menu-tile .ico { color: var(--c); }
+.sheet .list.menu-grid .btn.menu-tile.active .ico { color: inherit; }
+.sheet .list.menu-grid .btn.menu-tile:disabled { opacity: .38; }
+.sheet .list.menu-grid .btn.menu-tile:disabled .ico { color: var(--muted); }
+@media (orientation: landscape) and (max-height: 600px) {
+  /* Phone review 24 Dec: grouped tiles made More scroll in landscape and
+     the known WebView scroll-ghosting smeared headings over tiles. Five
+     columns (largest group = 5) + row tiles = one row per group, all
+     five groups fit a short screen with no scroll at all. */
+  .sheet { padding-top: calc(var(--safe-top) + 2px); padding-left: calc(var(--safe-left) + 14px); padding-right: calc(var(--safe-right) + 14px); }
+  .sheet:has(.menu-grid) { max-width: min(880px, 96vw); max-height: 98vh; padding-bottom: calc(var(--safe-bottom) + 6px); }
+  /* r5 review: still a few px of scroll on the phone (UV row below the
+     fold), and any scroll repaints as ghosting. Compact harder and lock
+     the body scroll: five groups must fit a ~360px-tall landscape screen. */
+  .sheet:has(.menu-grid) .sheet-head { padding: 0; }
+  .sheet:has(.menu-grid) .sheet-head h2 { font-size: 15px; margin: 2px 0; padding-top: 2px; }
+  .sheet:has(.menu-grid) .sheet-body { overflow: hidden; }
+  .sheet h3.menu-group { margin: 4px 0 1px; font-size: 10px; }
+  .sheet h3.menu-group:first-child { margin-top: 1px; }
+  .sheet .list.menu-grid { grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .sheet .list.menu-grid .btn.menu-tile { flex-direction: row; justify-content: flex-start; min-height: 34px; padding: 3px 7px; font-size: 11px; gap: 5px; text-align: left; }
+  .sheet .list.menu-grid .btn.menu-tile .ico svg { width: 16px; height: 16px; }
+}
+
+@media (orientation: landscape) and (max-height: 600px) {
+  /* Adjust colours sheet (r7 review): four full-width op rows + slider +
+     Apply overflowed a landscape screen and scroll-ghosted. Two columns
+     for the ops and compact rows fit without scrolling. */
+  .sheet .list.adjust-ops { grid-template-columns: 1fr 1fr; gap: 6px; }
+  .sheet .list.adjust-ops .btn { min-height: 38px; padding: 6px 12px; }
+  .sheet .list.adjust-ops .btn + .btn { margin-top: 0; }
 }

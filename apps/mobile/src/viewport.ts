@@ -31,6 +31,33 @@ export interface ViewportHooks {
 
 const DEFAULT_COLOR = new THREE.Color(0xb9bec8);
 
+/**
+ * Emissive display rule (viewport only — document material data and exports
+ * are never touched; global tone mapping stays ACES at exposure 1.15).
+ *
+ * ACES desaturates strong emissive toward white (a saturated green emissive
+ * renders pale), so a material with any emissive opts out of tone mapping
+ * (`toneMapped = false`) and its base colour is dimmed in proportion to the
+ * emissive strength (strongest channel): full emissive -> black base, weak
+ * emissive -> base almost unchanged. Without the dimming, the un-tonemapped
+ * diffuse would blow out brighter than its ACES neighbours.
+ *
+ * Textured materials keep a base floor: material.color multiplies the map,
+ * so a black base would erase the texture entirely. At full emissive the
+ * texture still shows at 25% diffuse over the glow.
+ */
+export const EMISSIVE_TEXTURE_BASE_FLOOR = 0.25;
+
+export function emissiveDisplay(
+  emissive: readonly [number, number, number] | undefined,
+  textured: boolean,
+): { strength: number; toneMapped: boolean; baseScale: number } {
+  const strength = Math.min(1, Math.max(0, emissive?.[0] ?? 0, emissive?.[1] ?? 0, emissive?.[2] ?? 0));
+  if (strength <= 0) return { strength: 0, toneMapped: true, baseScale: 1 };
+  const baseScale = textured ? Math.max(1 - strength, EMISSIVE_TEXTURE_BASE_FLOOR) : 1 - strength;
+  return { strength, toneMapped: false, baseScale };
+}
+
 // ------------------------------------------------------------------ gesture arbitration (audit Muse-9)
 
 /** Drags starting this close to the left/right canvas edge orbit, even on the model. */
@@ -258,6 +285,8 @@ export function meshStructureSignature(mesh: EditMesh): string {
 }
 
 export interface CachedTexture {
+  /** Owning document: version+size alone collide across projects/snapshots. */
+  doc?: TextureDoc;
   version: string;
   tex: THREE.CanvasTexture;
   canvas: HTMLCanvasElement;
@@ -278,7 +307,8 @@ export function syncCachedTexture(
 ): CachedTexture | null {
   const version = `${doc.version}:${doc.width}x${doc.height}`;
   if (cached && cached.canvas.width === doc.width && cached.canvas.height === doc.height) {
-    if (cached.version !== version) {
+    if (cached.doc !== doc || cached.version !== version) {
+      cached.doc = doc;
       doc.flattenInto(cached.img.data);
       cached.ctx.putImageData(cached.img, 0, 0);
       cached.tex.needsUpdate = true;
@@ -303,7 +333,7 @@ export function syncCachedTexture(
   tex.generateMipmaps = true;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  return { version, tex, canvas, ctx, img };
+  return { doc, version, tex, canvas, ctx, img };
 }
 
 /** Camera distance so a sphere fits the tighter of vertical/horizontal FOV, with margin. */
@@ -511,11 +541,18 @@ export class Viewport {
   previewMaterialColor(id: string, rgb: [number, number, number]): void {
     const node = this.nodes.get(id);
     if (!node) return;
+    const obj = app.doc.objects.get(id);
     node.traverse((o) => {
       if (o instanceof THREE.Mesh) {
         const m = o.material as THREE.MeshStandardMaterial;
         m.map = null;
         m.color.setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, THREE.SRGBColorSpace);
+        // Preview the base as it will actually display next to this slot's
+        // emissive (dimmed by the emissive display rule), not at full colour.
+        const slot = (o.userData.triIndex as TriIndex | undefined)?.slot ?? 0;
+        const matDef = obj?.slots[slot] ? app.doc.materials.get(obj.slots[slot]) : undefined;
+        const display = emissiveDisplay(matDef?.emissive, false);
+        if (display.baseScale !== 1) m.color.multiplyScalar(display.baseScale);
         m.needsUpdate = true;
       }
     });
@@ -780,7 +817,12 @@ export class Viewport {
       const material = child.material as THREE.MeshStandardMaterial;
       if (material.map !== tex) {
         material.map = tex;
-        material.color.set(0xffffff);
+        // White map multiplier, dimmed by the emissive display rule so a
+        // paint stroke cannot resurrect the full-brightness texture over a
+        // strong emissive (and the texture floor keeps the pattern visible).
+        const display = emissiveDisplay(matDef.emissive, true);
+        material.color.setScalar(display.baseScale);
+        if (material.toneMapped !== display.toneMapped) material.toneMapped = display.toneMapped;
         material.needsUpdate = true;
       }
       refreshed = true;
@@ -843,6 +885,24 @@ export class Viewport {
    * structure changed, or a child lacks its tri index. Also restores rendered
    * material props from the document, so a colour preview cannot stick.
    */
+  /**
+   * Applies the emissive display rule to a rendered material whose color was
+   * just set to the undimmed base (or white for a texture map). Display only:
+   * the document material is read, never written.
+   */
+  private applyEmissiveDisplay(
+    material: THREE.MeshStandardMaterial,
+    matDef: { emissive: [number, number, number] } | undefined,
+    textured: boolean,
+  ): void {
+    const display = emissiveDisplay(matDef?.emissive, textured);
+    if (material.toneMapped !== display.toneMapped) {
+      material.toneMapped = display.toneMapped;
+      material.needsUpdate = true; // tone mapping is compiled into the program
+    }
+    if (display.baseScale !== 1) material.color.multiplyScalar(display.baseScale);
+  }
+
   private applyMaterialProps(child: THREE.Mesh, matDef: { baseColor: [number, number, number, number]; metallic: number; roughness: number; emissive: [number, number, number]; clearcoat?: number; textureId: string | null } | undefined): void {
     const material = child.material as THREE.MeshStandardMaterial;
     material.metalness = matDef?.metallic ?? 0;
@@ -876,6 +936,7 @@ export class Viewport {
       if (matDef) material.color.setRGB(matDef.baseColor[0], matDef.baseColor[1], matDef.baseColor[2], THREE.SRGBColorSpace);
       else material.color.copy(DEFAULT_COLOR);
     }
+    this.applyEmissiveDisplay(material, matDef, Boolean(tex));
   }
 
   private tryUpdateNodeInPlace(id: string, force = false): boolean {
@@ -1013,6 +1074,7 @@ export class Viewport {
           material.color.set(0xffffff);
         }
       }
+      this.applyEmissiveDisplay(material, matDef, Boolean(material.map));
       const mesh = new THREE.Mesh(geo, material);
       mesh.castShadow = (matDef?.baseColor[3] ?? 1) >= 1 && (matDef?.transmission ?? 0) === 0;
       mesh.renderOrder = obj.renderOrder ?? 0;

@@ -8,7 +8,7 @@ import { commandFromToolCall, isReadTool, readToolSchemas, splitIdempotencyKey, 
  * This file is runtime-agnostic so it can be unit tested without Workers.
  */
 
-export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.0.0" };
+export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.1.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_EXPORT_CHARS = 1_500_000;
 
@@ -16,7 +16,7 @@ export const INSTRUCTIONS = `Facet is a mobile 3D modelling app. You are editing
 
 Conventions: right-handed, Y up, units are metres. Meshes are polygon meshes (quads and n-gons allowed). Faces wind counter-clockwise seen from outside. Object-level transforms (position / rotation as Euler XYZ radians / scale) are separate from mesh vertices, which are in object-local space. UV (0,0) is the bottom-left of a texture and v points up.
 
-Workflow: call facet_get_scene first. You can see the scene with facet_screenshot (the app must be open in the foreground on the user's phone; if it errors, ask the user to open Facet). Find face indices with facet_query_faces or facet_pick instead of guessing from the image; screenshot highlightFaces shows which faces indices mean. Use facet_get_mesh to read vertex positions and face indices before targeting faces/edges/vertices; indices refer to the mesh as it is right now and change after topology edits (extrude, inset, subdivide, loop cut, delete, weld) - read the mesh again after those. Tool results for extrude/inset/subdivide/loop cut include "selectFaces" with the new face indices. Prefer a few well-chosen operations over many tiny ones. Unwrap UVs (facet_unwrap_uv) before painting textures; facet_pack_uvs re-packs existing islands without overlap. Clean up imported or damaged meshes with facet_repair_mesh, cut triangle counts with facet_decimate, reshape softly with facet_proportional_move, move the pivot with facet_set_origin (centre or bottom) and bake scale/rotation with facet_apply_transform (both refuse animated objects), and bend/twist/taper with facet_deform_mesh (subdivide first for smooth results); sculpt, proportional move and deform accept an optional procedural "mask" (gradient, sphere or facing) that limits where they apply and is not saved in the file. Not sure which tool does what? Call facet_list_tools (filter by group or text); facet_engine_info reports engine and file-format versions. Animation: facet_create_clip, then facet_set_keyframe (or pose the object with facet_transform_object and call facet_key_object); times are seconds, rotation is Euler XYZ radians and is interpolated per component (4*PI = two full turns). facet_set_time moves the playhead and leaves the sampled pose on the objects; export animated glTF with facet_export format glb + clipId. Prefer facet_batch for multi-part builds (atomic, one undo, "$0.id" references; counts toward the rate limit once per command, max 150/minute). Mutating tools accept an optional idempotencyKey: after a timeout, retry with the same key and arguments to get the original result instead of applying the change twice. Save a facet_snapshot before risky edits; facet_get_changes shows what the user changed. Run facet_validate (preset roblox/gltf) before exporting and facet_measure for sizes. Changes are undoable by the user.`;
+Workflow: call facet_get_scene first. You can see the scene with facet_screenshot (the app must be open in the foreground on the user's phone; if it errors, ask the user to open Facet). Find face indices with facet_query_faces or facet_pick instead of guessing from the image; screenshot highlightFaces shows which faces indices mean. Use facet_get_mesh to read vertex positions and face indices before targeting faces/edges/vertices; indices refer to the mesh as it is right now and change after topology edits (extrude, inset, subdivide, loop cut, delete, weld) - read the mesh again after those. Tool results for extrude/inset/bevel include "selectFaces" plus "sideFaces" (new walls/ring); subdivide/loop cut include "selectFaces". Rotation inputs accept radians or rotationDeg/rotationStepDeg degrees (one only). facet_duplicate_object takes ids+offset+group to copy a whole assembly in one undo. facet_validate pages large scenes: follow nextCursor until null. Prefer a few well-chosen operations over many tiny ones. Unwrap UVs (facet_unwrap_uv) before painting textures; facet_pack_uvs re-packs existing islands without overlap. Clean up imported or damaged meshes with facet_repair_mesh, cut triangle counts with facet_decimate, reshape softly with facet_proportional_move, move the pivot with facet_set_origin (centre or bottom) and bake scale/rotation with facet_apply_transform (both refuse animated objects), and bend/twist/taper with facet_deform_mesh (subdivide first for smooth results); sculpt, proportional move and deform accept an optional procedural "mask" (gradient, sphere or facing) that limits where they apply and is not saved in the file. Not sure which tool does what? Call facet_list_tools (filter by group or text); facet_engine_info reports engine and file-format versions. Animation: facet_create_clip, then facet_set_keyframe (or pose the object with facet_transform_object and call facet_key_object); times are seconds, rotation is Euler XYZ radians and is interpolated per component (4*PI = two full turns). facet_set_time moves the playhead and leaves the sampled pose on the objects; export animated glTF with facet_export format glb + clipId. Prefer facet_batch for multi-part builds (atomic, one undo, "$0.id" references; counts toward the rate limit once per command, max 150/minute). Mutating tools accept an optional idempotencyKey: after a timeout, retry with the same key and arguments to get the original result instead of applying the change twice. Save a facet_snapshot before risky edits; facet_get_changes shows what the user changed. Run facet_validate (preset roblox/gltf) before exporting and facet_measure for sizes. Changes are undoable by the user.`;
 
 export interface McpHost {
   doc(): FacetDocument;
@@ -30,6 +30,8 @@ export interface McpHost {
   /** Optional ?tools= group filter for tools/list. */
   toolGroups?: string[];
   changes(sinceRev: number): unknown;
+  /** Current document revision (validate paging guard). */
+  rev(): number;
   /** Per-session idempotency result cache (one instance per session). */
   idempotency: IdempotencyCache;
 }
@@ -254,7 +256,7 @@ const textResult = (value: unknown, isError = false) => ({
 
 /** Handles one JSON-RPC message. Returns null for notifications (no response expected). */
 export const TOOL_GROUPS: Record<string, string[]> = {
-  read: ["facet_list_tools", "facet_engine_info", "facet_get_scene", "facet_get_mesh", "facet_screenshot", "facet_get_camera", "facet_get_selection", "facet_query_faces", "facet_pick", "facet_validate", "facet_measure", "facet_groups", "facet_get_changes", "facet_get_animation", "facet_preview_animation", "facet_set_camera", "facet_select_object"],
+  read: ["facet_list_tools", "facet_engine_info", "facet_get_scene", "facet_get_mesh", "facet_screenshot", "facet_get_camera", "facet_get_selection", "facet_query_faces", "facet_pick", "facet_validate", "facet_measure", "facet_groups", "facet_get_changes", "facet_get_animation", "facet_set_camera", "facet_select_object"],
   build: ["facet_add_object", "facet_delete_object", "facet_transform_object", "facet_duplicate_object", "facet_rename_object", "facet_mirror_object", "facet_place_on_surface", "facet_boolean", "facet_group_create", "facet_group_delete", "facet_group_set_objects", "facet_array_object", "facet_create_material", "facet_assign_material", "facet_batch", "facet_snapshot", "facet_undo", "facet_redo", "facet_adjust_texture", "facet_set_origin", "facet_apply_transform", "facet_create_mesh", "facet_update_material", "facet_set_material_texture", "facet_create_texture", "facet_paint_stroke", "facet_fill_texture", "facet_texture_add_layer", "facet_texture_delete_layer", "facet_texture_move_layer", "facet_texture_update_layer", "facet_texture_import_image"],
   mesh: ["facet_extrude_faces", "facet_inset_faces", "facet_bevel_faces", "facet_bevel_edges", "facet_delete_faces", "facet_subdivide", "facet_loop_cut", "facet_flip_normals", "facet_weld_vertices", "facet_unwrap_uv", "facet_pack_uvs", "facet_decimate", "facet_repair_mesh", "facet_proportional_move", "facet_deform_mesh", "facet_move_vertices", "facet_sculpt_stroke"],
   anim: ["facet_create_clip", "facet_set_keyframe", "facet_set_keyframes", "facet_key_object", "facet_delete_keyframe", "facet_anim_preset", "facet_set_time", "facet_preview_animation", "facet_get_animation", "facet_delete_clip", "facet_update_clip", "facet_move_keyframe"],
@@ -327,6 +329,13 @@ export async function handleRpc(message: unknown, host: McpHost): Promise<RpcRes
       if (typeof name !== "string") return rpcError(id, -32602, "tools/call requires a tool name");
       const known = toolDefinitions.some((t) => t.name === name);
       if (!known) return rpcError(id, -32602, `Unknown tool: ${name}`);
+      // ?tools= groups are enforced here, not just hidden from tools/list:
+      // a read-group session must not mutate by calling a tool name directly.
+      // facet_list_tools is exempt: it only ever lists the visible tools,
+      // and a group-restricted agent needs it to discover what it may call.
+      if (host.toolGroups && name !== "facet_list_tools" && !visibleTools(host).some((t) => t.name === name)) {
+        return rpcError(id, -32602, `Tool ${name} is not in this session's tool groups (${host.toolGroups.join(",")})`);
+      }
       try {
         const split = splitIdempotencyKey(name, req.params?.arguments ?? {});
         if (!split.ok) return { jsonrpc: "2.0", id, result: textResult(`Error: ${split.error}`, true) };
@@ -401,6 +410,58 @@ async function resolveCamera(doc: FacetDocument, host: McpHost, input: Record<st
   const len = Math.hypot(...dir);
   const position = target.map((v, i) => v + (dir[i] / len) * dist) as Vec3;
   return { name: view, position, target, up, fov: CAMERA_FOV };
+}
+
+/** Face budget per facet_validate page (Worker CPU); scenes larger than this page by object. */
+export const VALIDATE_PAGE_FACES = 15_000;
+
+interface ValidateCursor { v: 1; rev: number; after: string }
+
+function encodeValidateCursor(cursor: ValidateCursor): string {
+  return btoa(JSON.stringify(cursor)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+function decodeValidateCursor(raw: string): ValidateCursor | null {
+  try {
+    const parsed = JSON.parse(atob(raw.replaceAll("-", "+").replaceAll("_", "/"))) as ValidateCursor;
+    return parsed?.v === 1 && Number.isInteger(parsed.rev) && typeof parsed.after === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One page of objects to validate, in document order, up to the face budget
+ * (a single object larger than the budget still gets its own page, matching
+ * the per-objectId path). The cursor pins the revision: any edit between
+ * pages invalidates it instead of silently skipping or repeating objects.
+ */
+export function validatePage<T extends { id: string; mesh: { faces: unknown[] } }>(
+  objects: T[],
+  cursor: string | undefined,
+  rev: number,
+  budget = VALIDATE_PAGE_FACES,
+): { ok: true; page: T[]; nextCursor: string | null } | { ok: false; error: string } {
+  let start = 0;
+  if (cursor !== undefined) {
+    const decoded = decodeValidateCursor(cursor);
+    if (!decoded) return { ok: false, error: "Invalid validate cursor; restart facet_validate without a cursor" };
+    if (decoded.rev !== rev) return { ok: false, error: `Scene changed since the previous validate page (rev ${decoded.rev} -> ${rev}); restart facet_validate without a cursor` };
+    const at = objects.findIndex((o) => o.id === decoded.after);
+    if (at < 0) return { ok: false, error: "Validate cursor object no longer exists; restart facet_validate without a cursor" };
+    start = at + 1;
+  }
+  const page: T[] = [];
+  let faces = 0;
+  for (let i = start; i < objects.length; i++) {
+    const count = objects[i].mesh.faces.length;
+    if (page.length > 0 && faces + count > budget) break;
+    page.push(objects[i]);
+    faces += count;
+    if (faces >= budget) break;
+  }
+  const done = start + page.length >= objects.length;
+  return { ok: true, page, nextCursor: done || page.length === 0 ? null : encodeValidateCursor({ v: 1, rev, after: page[page.length - 1].id }) };
 }
 
 function cpuGuard(cmd: { type: string; [k: string]: any }): string | null {
@@ -583,11 +644,29 @@ async function callTool(name: string, args: unknown, host: McpHost) {
         return textResult(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
       }
     case "facet_validate": {
-      const totalFaces = [...doc.objects.values()].reduce((n, o) => n + o.mesh.faces.length, 0);
-      if (!input.objectId && totalFaces > 15_000) return textResult(`Error: scene has ${totalFaces} faces; validate per objectId to stay within Worker CPU limits`, true);
-      const objs = input.objectId ? [...doc.objects.values()].filter((o) => o.id === input.objectId) : [...doc.objects.values()];
-      if (input.objectId && objs.length === 0) return textResult(`Error: No object ${input.objectId}`, true);
-      return textResult(validateScene(objs, { preset: input.preset }));
+      const rev = host.rev();
+      const all = [...doc.objects.values()];
+      const sceneTriangles = all.reduce((n, o) => n + o.mesh.faces.reduce((m, f) => m + Math.max(0, f.length - 2), 0), 0);
+      if (input.objectId) {
+        if (input.cursor) return textResult("Error: facet_validate takes objectId or cursor, not both", true);
+        const objs = all.filter((o) => o.id === input.objectId);
+        if (objs.length === 0) return textResult(`Error: No object ${input.objectId}`, true);
+        return textResult({ ...validateScene(objs, { preset: input.preset, sceneTriangles }), rev, nextCursor: null });
+      }
+      const paged = validatePage(all, input.cursor || undefined, rev); // null/"" cursor = first page
+      if (!paged.ok) return textResult(`Error: ${paged.error}`, true);
+      const result = validateScene(paged.page, { preset: input.preset, sceneTriangles });
+      return textResult({
+        ...result,
+        rev,
+        nextCursor: paged.nextCursor,
+        page: {
+          objects: paged.page.length,
+          objectsTotal: all.length,
+          faces: result.stats.faces,
+          facesTotal: all.reduce((n, o) => n + o.mesh.faces.length, 0),
+        },
+      });
     }
     case "facet_measure":
       if (input.objectId && !doc.objects.has(input.objectId)) return textResult(`Error: No object ${input.objectId}`, true);

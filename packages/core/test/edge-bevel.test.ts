@@ -74,6 +74,64 @@ describe("bevelEdges", () => {
     expect(out.signedVolume()).toBeGreaterThan(0);
   });
 
+  it("strip and fill UVs stay inside one island (paint-over-bevel)", () => {
+    // Atlas cube: six islands in a 3x2 grid with gutters, like unwrapBox.
+    const atlasCube = () => {
+      const cube = createCube(2);
+      const unit: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+      cube.uvs = cube.faces.map((_, f) => {
+        const ox = (f % 3) / 3 + 0.02;
+        const oy = Math.floor(f / 3) / 2 + 0.02;
+        return unit.map(([u, v]) => [ox + u * 0.29, oy + v * 0.46] as [number, number]);
+      });
+      return cube;
+    };
+    const bbox = (uvs: [number, number][]) => ({
+      minU: Math.min(...uvs.map((q) => q[0])), maxU: Math.max(...uvs.map((q) => q[0])),
+      minV: Math.min(...uvs.map((q) => q[1])), maxV: Math.max(...uvs.map((q) => q[1])),
+    });
+    const distToBox = (uv: [number, number], b: ReturnType<typeof bbox>) =>
+      Math.hypot(Math.max(b.minU - uv[0], 0, uv[0] - b.maxU), Math.max(b.minV - uv[1], 0, uv[1] - b.maxV));
+
+    // One bevelled edge: the strip (last face) must hug ONE of the two
+    // adjacent islands — never span the atlas between them.
+    const cube = atlasCube();
+    const edge = allEdges(cube)[0];
+    const adjacent = cube.faces.map((f, i) => (f.includes(edge[0]) && f.includes(edge[1]) ? i : -1)).filter((i) => i >= 0);
+    expect(adjacent.length).toBe(2);
+    const islands = adjacent.map((f) => bbox(cube.uvs![f] as [number, number][]));
+    const out = bevelEdges(cube, [edge], 0.3);
+    const stripUvs = out.uvs![out.faceCount - 1] as [number, number][];
+    for (const uv of stripUvs) {
+      expect(Math.min(...islands.map((b) => distToBox(uv, b)))).toBeLessThan(0.08);
+      expect(uv[0]).toBeGreaterThanOrEqual(0);
+      expect(uv[0]).toBeLessThanOrEqual(1);
+      expect(uv[1]).toBeGreaterThanOrEqual(0);
+      expect(uv[1]).toBeLessThanOrEqual(1);
+    }
+    // Strip UV polygon is local: its bbox diagonal is island-scale, not atlas-scale.
+    const sb = bbox(stripUvs);
+    expect(Math.hypot(sb.maxU - sb.minU, sb.maxV - sb.minV)).toBeLessThan(0.6);
+
+    // All edges, segments 3: no face claims a cross-atlas UV polygon, no
+    // corner fill sits at texture centre, UVs stay in [0,1], deterministic.
+    const cube2 = atlasCube();
+    const out2 = bevelEdges(cube2, allEdges(cube2), 0.25, 3);
+    const out3 = bevelEdges(atlasCube(), allEdges(cube2), 0.25, 3);
+    expect(JSON.stringify(out2.uvs)).toBe(JSON.stringify(out3.uvs));
+    for (const faceUvs of out2.uvs!) {
+      const b = bbox(faceUvs as [number, number][]);
+      expect(Math.hypot(b.maxU - b.minU, b.maxV - b.minV)).toBeLessThan(0.65);
+      expect(faceUvs.every(([u, v]) => u === 0.5 && v === 0.5)).toBe(false);
+      for (const [u, v] of faceUvs) {
+        expect(u).toBeGreaterThanOrEqual(-1e-9);
+        expect(u).toBeLessThanOrEqual(1 + 1e-9);
+        expect(v).toBeGreaterThanOrEqual(-1e-9);
+        expect(v).toBeLessThanOrEqual(1 + 1e-9);
+      }
+    }
+  });
+
   it("rejects boundary edges and bad input", () => {
     const plane = createPlane(2, 1);
     expect(() => bevelEdges(plane, [allEdges(plane)[0]], 0.2)).toThrow(/manifold/);

@@ -10,6 +10,8 @@ import type { SceneObject } from "./types";
 
 export interface ValidateOptions {
   preset?: "roblox" | "gltf" | "none";
+  /** Scene-wide triangle total when validating one page of a larger scene (roblox wedge guidance). */
+  sceneTriangles?: number;
 }
 
 export interface ValidationIssue {
@@ -176,7 +178,7 @@ export function validateScene(objects: Iterable<SceneObject>, opts: ValidateOpti
   }
 
   if (preset === "roblox") {
-    const wedgeParts = totalTriangles * 2;
+    const wedgeParts = (opts.sceneTriangles ?? totalTriangles) * 2;
     if (wedgeParts > ROBLOX_WEDGE_PART_GUIDANCE) {
       push({ severity: "warning", code: "roblox-wedge-count", message: `Wedges export would create ~${wedgeParts} WedgeParts (${totalTriangles} triangles); prefer MeshPart mode for this scene.` });
     }

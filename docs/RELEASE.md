@@ -27,16 +27,24 @@ Secret GitHub: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_
 
 ## C. GitHub Release (jalur distribusi resmi)
 
-1. Push tag `v<versi>` (mis. `v1.0.0`): workflow **Android release**
-   membangun AAB/APK release bertanda tangan + `app-debug.apk`, lalu
-   membuat GitHub Release non-prerelease dengan catatan dari
-   `CHANGELOG.md`. `versionName` = tag tanpa huruf `v`;
-   `versionCode` = nomor run GitHub (naik otomatis).
-2. Build uji tanpa tag: jalankan workflow manual dengan
-   `upload_release` dicentang (terbit sebagai prerelease uji).
-3. Kebijakan privasi publik: https://loduf645.github.io/Facet/PRIVACY
+1. Push tag `v<versi>` (mis. `v1.1.0`): workflow **Android release**
+   membangun APK release bertanda tangan, lalu membuat
+   GitHub Release non-prerelease dengan catatan dari `CHANGELOG.md`
+   (bagian teratas). **AAB dan APK debug sengaja tidak dipublikasikan** (keputusan
+   pemilik: AAB bisa dirilis ulang ke Play oleh pihak lain; APK debug
+   tidak lagi berguna sejak signing rilis stabil) dan build tag
+   gagal bila secret keystore kosong, supaya APK unsigned tidak terbit.
+   `versionName` = tag tanpa huruf `v`; `versionCode` = 11000 + nomor run GitHub
+   (lantai versi supaya monoton lintas repo).
+2. **Deploy Worker MCP lebih dulu** sebelum mengumumkan APK baru:
+   protokol sinkronisasi naik ke v2 di 1.1.0, aplikasi lama akan ditolak
+   Worker baru dan aplikasi baru ditolak Worker lama — ketidakcocokan
+   gagal dengan jelas, bukan divergen diam-diam.
+3. Build uji tanpa tag: jalankan workflow manual dengan
+   `upload_release` dicentang (terbit sebagai prerelease `beta-<run>`).
+4. Kebijakan privasi publik: https://loduf645.github.io/Facet/PRIVACY
    (GitHub Pages dari repo publik; sumber `docs/PRIVACY.md`).
-4. Google Play bukan jalur distribusi saat ini; input `upload_to_play`
+5. Google Play bukan jalur distribusi saat ini; input `upload_to_play`
    dipertahankan bila keputusan berubah.
 
 ## D. Sebelum rilis publik

@@ -20,7 +20,7 @@ import { commandSchema } from "./commands";
  *  - After any change that is not a protocol command (import, open file, new project), upload the
  *    document with PUT and remember the returned rev.
  */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export const operationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("cmd"), cmd: commandSchema }),

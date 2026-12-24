@@ -204,4 +204,22 @@ describe("idempotencyKey (audit 7.4)", () => {
     expect(commandFromToolCall("facet_add_object", { primitive: "cube", idempotencyKey: "k" }).ok).toBe(false);
     expect(commandSchema.safeParse({ type: "object.add", primitive: "cube", idempotencyKey: "k" }).success).toBe(false);
   });
+  it("rotationDeg converts to radians at the MCP layer; both forms is an error", () => {
+    const deg = commandFromToolCall("facet_transform_object", { id: "o1", rotationDeg: [90, 0, -180] });
+    expect(deg.ok).toBe(true);
+    if (deg.ok && deg.command.type === "object.transform") {
+      expect(deg.command.rotation![0]).toBeCloseTo(Math.PI / 2);
+      expect(deg.command.rotation![2]).toBeCloseTo(-Math.PI);
+    } else throw new Error("expected transform command");
+    const step = commandFromToolCall("facet_array_object", { id: "o1", count: 3, offset: [1, 0, 0], rotationStepDeg: [0, 45, 0] });
+    expect(step.ok).toBe(true);
+    if (step.ok && step.command.type === "object.array") expect(step.command.rotationStep![1]).toBeCloseTo(Math.PI / 4);
+    expect(commandFromToolCall("facet_transform_object", { id: "o1", rotation: [0, 0, 0], rotationDeg: [0, 0, 0] }).ok).toBe(false);
+    expect(commandFromToolCall("facet_transform_object", { id: "o1", rotationDeg: [90, 0] }).ok).toBe(false);
+    expect(commandFromToolCall("facet_add_object", { primitive: "cube", rotationDeg: [0, 90, 0] }).ok).toBe(true);
+    // The advertised schema carries the degree field; the command schema does not.
+    const tool = toolDefinitions.find((t) => t.name === "facet_transform_object")!;
+    expect((tool.inputSchema.properties as Record<string, unknown>).rotationDeg).toBeTruthy();
+    expect(commandSchema.safeParse({ type: "object.transform", id: "o1", rotationDeg: [0, 0, 0] }).success).toBe(false);
+  });
 });

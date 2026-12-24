@@ -10,6 +10,8 @@ import {
   unwrapPlanar,
   unwrapSmart,
   uvBounds,
+  seamBridgeWorthIt,
+  uvSeamBreakNeeded,
   uvSignedArea,
 } from "../src";
 
@@ -38,6 +40,30 @@ describe("painting", () => {
     expect(r).toBeLessThan(135);
   });
 
+  it("clips dabs to the picked face island: no bleed into the neighbouring island", () => {
+    // Two islands side by side with a 4px gutter on a 128px texture, like
+    // packed cube faces. A 48px brush dabbed at the right edge of island A
+    // used to stamp ~20px into island B (paint "through" to another face).
+    const doc = new TextureDoc(128, 128);
+    const layer = doc.addLayer("base", [255, 255, 255, 255]);
+    const uvs: [number, number][][] = [
+      [[0, 0], [0.484, 0], [0.484, 1], [0, 1]], // island A ends x=62
+      [[0.516, 0], [1, 0], [1, 1], [0.516, 1]], // island B starts x=66
+    ];
+    const stroke = new StrokeSession(doc, layer.id, { ...defaultBrush, size: 48, hardness: 1, color: [255, 0, 0] }, uvs);
+    stroke.addPoint({ u: 0.484, v: 0.5, face: 0 });
+    expect(pixel(doc, layer.id, 60, 64)).toEqual([255, 0, 0, 255]); // inside A painted
+    expect(pixel(doc, layer.id, 63, 64)).toEqual([255, 0, 0, 255]); // 2px gutter spill ok
+    expect(pixel(doc, layer.id, 66, 64)).toEqual([255, 255, 255, 255]); // island B untouched
+    expect(pixel(doc, layer.id, 80, 64)).toEqual([255, 255, 255, 255]);
+    // Same dab without a face stays unclipped (raw UV painting via MCP).
+    const doc2 = new TextureDoc(128, 128);
+    const layer2 = doc2.addLayer("base", [255, 255, 255, 255]);
+    const raw = new StrokeSession(doc2, layer2.id, { ...defaultBrush, size: 48, hardness: 1, color: [255, 0, 0] }, uvs);
+    raw.addPoint({ u: 0.484, v: 0.5 });
+    expect(pixel(doc2, layer2.id, 80, 64)).toEqual([255, 0, 0, 255]);
+  });
+
   it("erases alpha", () => {
     const doc = new TextureDoc(16, 16);
     const layer = doc.addLayer("base", [10, 20, 30, 255]);
@@ -61,6 +87,71 @@ describe("painting", () => {
     expect(layer.pixels).toEqual(before);
     applyPatch(doc, patch, "redo");
     expect(layer.pixels).toEqual(painted);
+  });
+
+  it("break lifts the pen: no interpolated line across a UV seam, still one patch", () => {
+    const doc = new TextureDoc(64, 64);
+    const layer = doc.addLayer("base", [0, 0, 0, 255]);
+    const stroke = new StrokeSession(doc, layer.id, { ...defaultBrush, size: 6, hardness: 1, color: [255, 0, 0] });
+    stroke.addPoint({ u: 0.1, v: 0.5 });
+    stroke.addPoint({ u: 0.9, v: 0.5, break: true }); // other side of the cube, far island
+    expect(pixel(doc, layer.id, 6, 32)[0]).toBe(255);
+    expect(pixel(doc, layer.id, 57, 32)[0]).toBe(255);
+    expect(pixel(doc, layer.id, 32, 32)[0]).toBe(0); // midpoint untouched: no stray line
+    const patch = stroke.finish()!;
+    applyPatch(doc, patch, "undo");
+    expect(pixel(doc, layer.id, 6, 32)[0]).toBe(0);
+    expect(pixel(doc, layer.id, 57, 32)[0]).toBe(0);
+  });
+
+  it("uvSeamBreakNeeded: seam breaks, continuous island and small jumps do not", () => {
+    // Two quads sharing edge 1-2. Face 0 island at left, face 1 island at
+    // right with different UVs on the shared vertices = seam (cube edge).
+    const faces = [
+      [0, 1, 2, 3],
+      [1, 4, 5, 2],
+    ];
+    const seamUvs: [number, number][][] = [
+      [[0, 0], [0.4, 0], [0.4, 0.4], [0, 0.4]],
+      [[0.6, 0], [1, 0], [1, 0.4], [0.6, 0.4]],
+    ];
+    const base = { faces, prevFace: 0, nextFace: 1, brushSizePx: 16, textureWidth: 512, textureHeight: 512 };
+    expect(uvSeamBreakNeeded({ ...base, uvs: seamUvs, prevUv: [0.39, 0.2], nextUv: [0.61, 0.2] })).toBe(true);
+    // Same island: shared vertices carry identical UVs, fast swipe stays connected.
+    const islandUvs: [number, number][][] = [
+      [[0, 0], [0.4, 0], [0.4, 0.4], [0, 0.4]],
+      [[0.4, 0], [0.8, 0], [0.8, 0.4], [0.4, 0.4]],
+    ];
+    expect(uvSeamBreakNeeded({ ...base, uvs: islandUvs, prevUv: [0.1, 0.2], nextUv: [0.7, 0.2] })).toBe(false);
+    // Small jump across a seam still breaks: packed islands sit texels
+    // apart, and interpolating would paint into the neighbouring island.
+    // (Continuity comes from bridge + subdivision, not from this test.)
+    expect(uvSeamBreakNeeded({ ...base, uvs: seamUvs, prevUv: [0.4, 0.2], nextUv: [0.42, 0.2] })).toBe(true);
+    // ...but a small jump inside one continuous island does not break.
+    expect(uvSeamBreakNeeded({ ...base, uvs: islandUvs, prevUv: [0.39, 0.2], nextUv: [0.41, 0.2] })).toBe(false);
+    // Same face never breaks (fast swipe interpolates on purpose).
+    expect(uvSeamBreakNeeded({ ...base, uvs: seamUvs, nextFace: 0, prevUv: [0.05, 0.2], nextUv: [0.39, 0.2] })).toBe(false);
+    // No shared edge + big jump = finger teleported to another part.
+    expect(
+      uvSeamBreakNeeded({ ...base, faces: [[0, 1, 2, 3], [4, 5, 6, 7]], uvs: seamUvs, prevUv: [0.1, 0.2], nextUv: [0.8, 0.2] }),
+    ).toBe(true);
+  });
+
+  it("seam bridge fills dotted edge lines without painting across islands", () => {
+    // Riding an edge alternates faces: A dab, B dab, back to A further along.
+    // Bridging from A's last UV interpolates on A only; midpoint of the
+    // texture (between islands) stays clean, the gap on A fills.
+    expect(seamBridgeWorthIt([0.1, 0.5], [0.3, 0.5], 32, 512, 512)).toBe(true); // ~3 diameters
+    expect(seamBridgeWorthIt([0.1, 0.5], [0.9, 0.5], 32, 512, 512)).toBe(false); // real jump stays a lift
+    const doc = new TextureDoc(64, 64);
+    const layer = doc.addLayer();
+    const stroke = new StrokeSession(doc, layer.id, { ...defaultBrush, size: 6, hardness: 1, color: [255, 0, 0] });
+    stroke.addPoint({ u: 0.1, v: 0.5 }); // face A
+    stroke.addPoint({ u: 0.9, v: 0.5, break: true }); // face B island
+    stroke.addPoint({ u: 0.1, v: 0.5, break: true }); // bridge anchor on A
+    stroke.addPoint({ u: 0.3, v: 0.5 }); // interpolate A only
+    expect(pixel(doc, layer.id, 12, 32)[0]).toBe(255); // gap on A filled
+    expect(pixel(doc, layer.id, 32, 32)[3]).toBe(0); // between islands untouched
   });
 
   it("fill returns a patch only when something changed", () => {

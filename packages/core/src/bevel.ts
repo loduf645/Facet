@@ -1,5 +1,6 @@
 import { add, clamp, distance, lerp, scale, type Vec2, type Vec3 } from "./math";
 import type { EditMesh } from "./mesh";
+import type { OpResult } from "./ops";
 
 /**
  * Chamfers selected faces: each face is inset toward its centroid by
@@ -11,14 +12,14 @@ import type { EditMesh } from "./mesh";
  * Adjacent selected faces bevel independently (no merged corner patch),
  * which stays watertight but leaves a crease along shared edges.
  */
-export function bevelFaces(mesh: EditMesh, faceIds: number[], amount: number): EditMesh {
+export function bevelFaces(mesh: EditMesh, faceIds: number[], amount: number): OpResult {
   const t = Number.isFinite(amount) ? clamp(amount, 0, 0.9) : 0;
   const m = mesh.clone();
-  if (t === 0) return m;
-
   const sel = [...new Set(faceIds)].filter(
     (f) => Number.isInteger(f) && f >= 0 && f < mesh.faces.length && mesh.faces[f].length >= 3,
   );
+  if (t === 0) return { mesh: m, faces: sel, sideFaces: [] };
+  const sideFaces: number[] = [];
 
   for (const f of sel) {
     const face = mesh.faces[f];
@@ -49,7 +50,7 @@ export function bevelFaces(mesh: EditMesh, faceIds: number[], amount: number): E
 
     for (let i = 0; i < face.length; i++) {
       const j = (i + 1) % face.length;
-      m.addFace([face[i], face[j], inner[j], inner[i]], mesh.materialIds[f]);
+      sideFaces.push(m.addFace([face[i], face[j], inner[j], inner[i]], mesh.materialIds[f]));
       if (innerUvs && mesh.uvs && m.uvs) {
         m.uvs.push([mesh.uvs[f][i], mesh.uvs[f][j], innerUvs[j], innerUvs[i]]);
       }
@@ -57,5 +58,5 @@ export function bevelFaces(mesh: EditMesh, faceIds: number[], amount: number): E
     m.faces[f] = inner;
     if (innerUvs && m.uvs) m.uvs[f] = innerUvs;
   }
-  return m;
+  return { mesh: m, faces: sel, sideFaces };
 }

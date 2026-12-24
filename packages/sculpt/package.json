@@ -1,6 +1,6 @@
 {
   "name": "@facet/sculpt",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Facet sculpt engine: touch-friendly brushes that deform an EditMesh in place.",

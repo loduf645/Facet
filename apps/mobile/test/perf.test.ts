@@ -73,11 +73,15 @@ describe("paint stroke frames (audit 6.2)", () => {
     app.mode = "paint";
     app.paint.opacity = 0.5; // double application would be visible at 50% opacity
 
-    const points = [
-      { u: 0.3, v: 0.5 },
-      { u: 0.45, v: 0.5 },
-      { u: 0.6, v: 0.5 },
-    ];
+    // Points inside face 0's UV island, like real picks: dabs now clip to
+    // the picked face, so UVs outside its island would paint nothing.
+    const island = app.doc.objects.get(objectId)!.mesh.uvs![0];
+    const us = island.map(([u]) => u);
+    const vs = island.map(([, v]) => v);
+    const u0 = Math.min(...us);
+    const u1 = Math.max(...us);
+    const vMid = (Math.min(...vs) + Math.max(...vs)) / 2;
+    const points = [0.25, 0.5, 0.75].map((t) => ({ u: u0 + (u1 - u0) * t, v: vMid }));
     let pickIndex = 1; // pointerDown already consumed points[0]
     const hit = (p: { u: number; v: number }): Hit => ({
       objectId,
@@ -105,15 +109,13 @@ describe("paint stroke frames (audit 6.2)", () => {
     const expectedDoc = new TextureDoc(1024, 1024);
     const expectedLayer = expectedDoc.addLayer("base");
     expectedLayer.pixels.set(before);
-    const stroke = new StrokeSession(expectedDoc, expectedLayer.id, {
-      ...defaultBrush,
-      size: 48,
-      hardness: 0.7,
-      opacity: 0.5,
-      color: [230, 60, 60],
-      mode: "paint",
-    });
-    for (const p of points) stroke.addPoint(p);
+    const stroke = new StrokeSession(
+      expectedDoc,
+      expectedLayer.id,
+      { ...defaultBrush, size: 48, hardness: 0.7, opacity: 0.5, color: [230, 60, 60], mode: "paint" },
+      app.doc.objects.get(objectId)!.mesh.uvs,
+    );
+    for (const p of points) stroke.addPoint({ ...p, face: 0 });
     expectPixelsEqual(layer.pixels, expectedLayer.pixels);
     expect(layer.pixels).not.toEqual(before);
 
@@ -124,13 +126,48 @@ describe("paint stroke frames (audit 6.2)", () => {
     expectPixelsEqual(layer.pixels, expectedLayer.pixels);
   });
 
+  it("a stroke past the 5000-point schema cap commits in segments instead of vanishing", () => {
+    const objectId = addCube();
+    const target = ensurePaintTarget()!;
+    const layer = app.doc.textures.get(target.textureId)!.doc.getLayer(target.layerId);
+    const before = layer.pixels.slice();
+    app.mode = "paint";
+    const island = app.doc.objects.get(objectId)!.mesh.uvs![0];
+    const us = island.map(([u]) => u);
+    const vs = island.map(([, v]) => v);
+    const u0 = Math.min(...us);
+    const u1 = Math.max(...us);
+    const vMid = (Math.min(...vs) + Math.max(...vs)) / 2;
+    let i = 0;
+    const hit = (): Hit => ({
+      objectId, face: 0, localPoint: [0, 0, 0.5], localNormal: [0, 0, 1],
+      uv: [u0 + (u1 - u0) * (0.2 + 0.6 * ((i++ % 50) / 49)), vMid], distance: 1,
+    });
+    const vp = fakeViewport(hit);
+    const drag = createHooks(() => vp).pointerDown(0, 0, hit())!;
+    for (let n = 0; n < 5200; n++) drag.move(n, 0);
+    drag.end();
+    // Paint survived: segment commits kept every part of the stroke.
+    expect(layer.pixels).not.toEqual(before);
+    // Two segments = two undo steps; one undo leaves the first segment.
+    expect(app.doc.undo()).toBe(true);
+    expect(layer.pixels).not.toEqual(before);
+    expect(app.doc.undo()).toBe(true);
+    expectPixelsEqual(layer.pixels, before);
+  });
+
   it("cancel restores pixels and refreshes only the texture", () => {
     const objectId = addCube();
     const target = ensurePaintTarget()!;
     const layer = app.doc.textures.get(target.textureId)!.doc.getLayer(target.layerId);
     const before = layer.pixels.slice();
     app.mode = "paint";
-    const hit: Hit = { objectId, face: 0, localPoint: [0, 0, 0.5], localNormal: [0, 0, 1], uv: [0.5, 0.5], distance: 1 };
+    const island = app.doc.objects.get(objectId)!.mesh.uvs![0];
+    const centroid: [number, number] = [
+      island.reduce((sum, [u]) => sum + u, 0) / island.length,
+      island.reduce((sum, [, v]) => sum + v, 0) / island.length,
+    ];
+    const hit: Hit = { objectId, face: 0, localPoint: [0, 0, 0.5], localNormal: [0, 0, 1], uv: centroid, distance: 1 };
     const vp = fakeViewport(() => hit);
     const drag = createHooks(() => vp).pointerDown(0, 0, hit)!;
     drag.move(5, 0);

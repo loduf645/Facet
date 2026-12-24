@@ -24,12 +24,12 @@ export const IDEMPOTENCY_KEY_FIELD = "idempotencyKey";
 /** How long the Worker remembers a key's result. Keep tool descriptions in sync. */
 export const IDEMPOTENCY_TTL_MS = 3_600_000;
 const IDEMPOTENCY_NOTE =
-  " Optional idempotencyKey (string, max 128 chars): if a call times out, retry with the same key and the same arguments within 1 hour to get the original result without applying the change twice; reusing the key with different arguments is an error.";
+  " Optional idempotencyKey: after a timeout, retry same key+args within 1h to replay the result without re-applying; same key with different args errors.";
 const IDEMPOTENCY_KEY_SCHEMA = {
   type: "string",
   minLength: 1,
   maxLength: 128,
-  description: "Retry guard: same key + same arguments returns the original result without re-applying (remembered 1 hour per session).",
+  description: "Retry guard; see tool description (max 128 chars).",
 };
 
 /** Read-schema tools that still change the scene/session or produce a user-visible effect. */
@@ -50,7 +50,7 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   "object.add": {
     name: "facet_add_object",
     title: "Add primitive",
-    description: "Add a primitive mesh (cube, plane, sphere, cylinder, cone, torus, capsule, stairs, crystal) to the scene, optionally with initial position/rotation (Euler XYZ radians)/scale in the same call. Torus: radius=ring radius, size=tube diameter, rings=tube segments. Stairs: size=width/depth, height, subdivisions=steps. Returns the new object id.",
+    description: "Add a primitive (cube, plane, sphere, cylinder, cone, torus, capsule, stairs, crystal), optionally with position/rotation (radians, or rotationDeg)/scale. Torus: radius=ring radius, size=tube diameter, rings=tube segments. Stairs: size=width/depth, height, subdivisions=steps. Returns id.",
   },
   "object.addMesh": {
     name: "facet_create_mesh",
@@ -60,37 +60,37 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   },
   "object.delete": { name: "facet_delete_object", title: "Delete object", description: "Delete an object from the scene.", destructive: true },
   "object.rename": { name: "facet_rename_object", title: "Rename object", description: "Rename an object." },
-  "object.duplicate": { name: "facet_duplicate_object", title: "Duplicate object", description: "Duplicate an object. Returns the new object id." },
-  "object.mirror": { name: "facet_mirror_object", title: "Mirror object", description: "Duplicate an object mirrored across a plane on one axis (negative scale; winding flips on export). live=true keeps the copy linked so it follows every later edit of the source; apply=true merges the mirrored geometry into the source itself. Returns the new id (or the source id for apply)." },
-  "object.placeOnSurface": { name: "facet_place_on_surface", title: "Place on surface", description: "Snap an object onto a surface point (from facet_pick): origin moves to point + normal*offset and the local +Y axis (or +Z with align=z) aligns to the normal. Use after smoothing the target so details sit on the final surface instead of floating." },
-  "object.boolean": { name: "facet_boolean", title: "Boolean", description: "Destructive solid boolean between two closed (watertight) objects: union, subtract (id minus otherId) or intersect. Result replaces id as a triangle mesh in id's local space; otherId is consumed unless keepOther. Materials/UVs carry over (otherId slots appended). Open/non-manifold meshes are rejected - facet_repair_mesh first. One undo step.", destructive: true },
+  "object.duplicate": { name: "facet_duplicate_object", title: "Duplicate object", description: "Duplicate one object (id) or many at once (ids, one undo step), optionally shifted by offset; group=true also copies groups fully inside the duplicated set. Returns { id, ids } (id = first copy) and groupIds when group=true." },
+  "object.mirror": { name: "facet_mirror_object", title: "Mirror object", description: "Mirror-copy across a plane on one axis (negative scale; winding flips on export). live=true: copy follows later source edits. apply=true: merge mirrored geometry into the source. Returns new id (source id for apply)." },
+  "object.placeOnSurface": { name: "facet_place_on_surface", title: "Place on surface", description: "Snap an object onto a surface point (from facet_pick): origin to point + normal*offset, local +Y (or +Z with align=z) aligned to the normal. Place after smoothing the target so details do not float." },
+  "object.boolean": { name: "facet_boolean", title: "Boolean", description: "Boolean (union/subtract/intersect) between two watertight solids. Result replaces id (triangle mesh, id local space); otherId consumed unless keepOther. Materials/UVs carry over. Open/non-manifold rejected — facet_repair_mesh first. One undo.", destructive: true },
   "group.create": { name: "facet_group_create", title: "Create group", description: "Create a named group/collection of objects for organisation and per-group statistics (facet_groups). Groups do not move objects together. Returns the group id." },
   "group.delete": { name: "facet_group_delete", title: "Delete group", description: "Delete a group (objects themselves are untouched).", destructive: true },
   "group.setObjects": { name: "facet_group_set_objects", title: "Set group members", description: "Replace a group's member list, optionally renaming it." },
-  "object.array": { name: "facet_array_object", title: "Array object", description: "Create count-1 copies stepped by offset (and optional rotationStep) from the original. Returns new ids." },
-  "mesh.bevel": { name: "facet_bevel_faces", title: "Bevel faces", description: "Chamfer faces: inset toward centre and recess, softening the face boundary. Amount is a fraction 0.01-0.9." },
-  "mesh.bevelEdges": { name: "facet_bevel_edges", title: "Bevel edges", description: "True edge bevel: replace manifold edges (vertex index pairs) with a chamfer strip of the given width in object-local units; segments>1 rounds the profile. Adjacent faces shrink and vertex holes are filled, staying watertight. Boundary/non-manifold edges are rejected. Face indices change." },
+  "object.array": { name: "facet_array_object", title: "Array object", description: "Create count-1 copies stepped by offset (and optional rotationStep in radians, or rotationStepDeg in degrees) from the original. Returns new ids." },
+  "mesh.bevel": { name: "facet_bevel_faces", title: "Bevel faces", description: "Chamfer faces: inset toward centre and recess, softening the face boundary. Amount is a fraction 0.01-0.9. Returns selectFaces (inset faces) and sideFaces (ring quads)." },
+  "mesh.bevelEdges": { name: "facet_bevel_edges", title: "Bevel edges", description: "Edge bevel: replace manifold edges (vertex pairs) with a chamfer strip of width (local units); segments>1 rounds it. Stays watertight; boundary/non-manifold edges rejected. Face indices change." },
   "object.transform": {
     name: "facet_transform_object",
     title: "Transform object",
-    description: "Set an object's position, rotation (Euler XYZ radians) and/or scale. Omitted fields are left unchanged.",
+    description: "Set an object's position, rotation (Euler XYZ radians, or rotationDeg in degrees — give only one) and/or scale. Omitted fields are left unchanged.",
   },
   "object.setOrigin": {
     name: "facet_set_origin",
     title: "Set origin",
-    description: "Move an object's pivot to its bounding-box centre or bottom centre without changing how it looks or where it is (vertices shift, position compensates). Useful after importing a model with a far-away origin. Fails for animated objects.",
+    description: "Move pivot to bounding-box centre or bottom centre; look and place unchanged. Fails for animated objects.",
   },
   "object.applyTransform": {
     name: "facet_apply_transform",
     title: "Apply transform",
-    description: "Bake the object's scale (and by default rotation) into its vertices and reset scale to 1 (rotation to 0). Appearance and position stay the same. Mirrored (negative) scale is handled by flipping winding. Fails for animated objects.",
+    description: "Bake scale (and by default rotation) into vertices; reset to 1/0. Appearance unchanged; negative scale flips winding. Fails for animated objects.",
   },
   "mesh.extrude": {
     name: "facet_extrude_faces",
     title: "Extrude faces",
-    description: "Extrude a region of faces along their average normal. Face indices refer to the current mesh; use facet_get_mesh to inspect it.",
+    description: "Extrude a region of faces along their average normal. Returns selectFaces (moved faces) and sideFaces (new walls). Face indices refer to the current mesh; use facet_get_mesh to inspect it.",
   },
-  "mesh.inset": { name: "facet_inset_faces", title: "Inset faces", description: "Inset each given face toward its centre by a fraction (0-0.95)." },
+  "mesh.inset": { name: "facet_inset_faces", title: "Inset faces", description: "Inset each given face toward its centre by a fraction (0-0.95). Returns selectFaces (inner faces) and sideFaces (ring quads)." },
   "mesh.subdivide": {
     name: "facet_subdivide",
     title: "Subdivide",
@@ -104,48 +104,50 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   "mesh.deleteFaces": { name: "facet_delete_faces", title: "Delete faces", description: "Delete faces (and any vertices left unused).", destructive: true },
   "mesh.translateVertices": { name: "facet_move_vertices", title: "Move vertices", description: "Translate vertices by a delta (object-local space)." },
   "mesh.flipNormals": { name: "facet_flip_normals", title: "Flip normals", description: "Reverse face winding for the given faces (all faces when omitted)." },
-  "mesh.weld": { name: "facet_weld_vertices", title: "Weld vertices", description: "Merge vertices closer than a distance and remove collapsed faces." },
+  "mesh.weld": { name: "facet_weld_vertices", title: "Weld vertices", description: "Merge vertices closer than a distance and remove collapsed faces. Returns merged count and before/after vertex/face counts; no change = no undo step." },
   "mesh.repair": {
     name: "facet_repair_mesh",
     title: "Repair mesh",
     description:
-      "Fix common mesh problems in one undoable step: flipped/inconsistent normals (closed pieces end up pointing outward), zero-area and duplicate faces, small holes (capped with one polygon; big openings and sheet borders are left alone), loose vertices. Face indices may change. Returns a report (counts, openEdges, nonManifoldEdges, closed). Run facet_validate afterwards.",
+      "Fix mesh problems in one undo: flipped normals, zero-area/duplicate faces, small holes (big openings/sheet borders left), loose vertices. Face indices may change. Returns report; run facet_validate after.",
   },
   "mesh.decimate": {
     name: "facet_decimate",
     title: "Decimate mesh",
     description:
-      "Reduce an object's triangle count to a budget (targetTriangles) or fraction (ratio), e.g. to fit Roblox/mobile mesh limits or make a LOD. Keeps flat areas flat and sharp corners; open borders stay in place unless protectBoundary=false. UVs are cleared (re-run facet_unwrap_uv); material assignment is kept. Face indices change. Returns before/after counts and reachedTarget (false when the budget is below what the method can reach).",
+      "Reduce triangle count to targetTriangles or ratio (Roblox/mobile limits, LOD). Open borders kept unless protectBoundary=false. UVs cleared (re-run facet_unwrap_uv); materials kept. Face indices change. Returns before/after + reachedTarget.",
   },
   "mesh.deform": {
     name: "facet_deform_mesh",
     title: "Deform mesh",
     description:
-      "Bend, twist or taper a whole object along an axis of its bounding box (e.g. bend a tower, twist a column, taper a horn). Quality follows mesh density along the axis, so facet_subdivide first for smooth results. Optional mask limits where it applies. Topology, UVs and materials are kept.",
+      "Bend/twist/taper along a bounding-box axis. Quality follows mesh density — facet_subdivide first for smooth results. Optional mask. Topology/UVs/materials kept.",
   },
   "mesh.proportionalTranslate": {
     name: "facet_proportional_move",
     title: "Proportional move",
     description:
-      "Move vertices by a delta and pull nearby vertices along with a falloff (smooth, linear, sharp or constant) within radius (object-local units) of the selection. Good for soft bumps and organic shaping. Optional mask limits where it applies. Returns how many vertices moved (and mask coverage).",
+      "Move vertices by delta, pulling neighbours within radius (local units) with falloff (smooth/linear/sharp/constant). Optional mask. Returns moved count.",
   },
   "material.create": { name: "facet_create_material", title: "Create material", description: "Create a PBR material. Returns the material id." },
   "material.update": { name: "facet_update_material", title: "Update material", description: "Change fields of a PBR material." },
   "material.assign": {
     name: "facet_assign_material",
     title: "Assign material",
-    description: "Assign a material to an object, or only to the given faces.",
+    description:
+      "Assign material to an object or given faces. Textured material + no UVs (primitives are born without): auto-unwrap in same undo; result lists uvAutoUnwrapped.",
   },
   "material.setTexture": {
     name: "facet_set_material_texture",
     title: "Set material texture",
-    description: "Use a texture as a material's base colour map (null clears it).",
+    description:
+      "Set a material's base colour map (null clears). Wearers without UVs are auto-unwrapped in same undo (uvAutoUnwrapped), else texture renders white.",
   },
   "uv.pack": {
     name: "facet_pack_uvs",
     title: "Pack UVs",
     description:
-      "Re-pack an object's existing UV islands into the 0-1 square without overlap (equal texel density kept, shapes not distorted, never mirrored). Use after facet_unwrap_uv, or after hand edits that left islands overlapping. Requires UVs. Returns islands, coverage (0-1 share of the texture used) and scale.",
+      "Re-pack UV islands into 0-1 without overlap (texel density kept, never mirrored). Requires UVs. Returns islands, coverage, scale.",
   },
   "uv.unwrap": {
     name: "facet_unwrap_uv",
@@ -156,14 +158,15 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   "texture.paintStroke": {
     name: "facet_paint_stroke",
     title: "Paint stroke",
-    description: "Paint a brush stroke along a path of UV points (u,v in 0-1, v up) onto a texture layer.",
+    description:
+      "Paint along UV points (0-1, v up); dabs interpolate between points. break:true lifts the pen before that point — required when crossing a UV seam, else a stray line paints across the texture. Pass objectId + per-point face to clip dabs to each face UV island (prevents bleed into neighbouring islands).",
   },
   "texture.fill": { name: "facet_fill_texture", title: "Fill texture layer", description: "Fill a texture layer with a solid RGBA colour." },
   "texture.addLayer": { name: "facet_texture_add_layer", title: "Add texture layer", description: "Add a layer on top of a texture's stack. Returns the layer id." },
   "texture.deleteLayer": { name: "facet_texture_delete_layer", title: "Delete texture layer", description: "Delete a texture layer (the last layer cannot be deleted).", destructive: true },
   "texture.moveLayer": { name: "facet_texture_move_layer", title: "Move texture layer", description: "Move a layer in the stack (toIndex 0 = bottom)." },
   "texture.updateLayer": { name: "facet_texture_update_layer", title: "Update texture layer", description: "Rename a layer and/or set visible, opacity (0-1) and blend mode (normal/multiply/screen/add/overlay)." },
-  "texture.importImage": { name: "facet_texture_import_image", title: "Import image as texture", description: "Write base64 RGBA pixels (row 0 = top, dimensions must equal the texture size) into a layer, by default a new layer on top. The image then maps through the object's UVs and exports in GLB. One undo step." },
+  "texture.importImage": { name: "facet_texture_import_image", title: "Import image as texture", description: "Write base64 RGBA pixels (row 0 = top, size must equal texture) into a layer (default new top layer). Maps via UVs, exports in GLB. One undo." },
   "texture.adjust": {
     name: "facet_adjust_texture",
     title: "Adjust texture layer",
@@ -173,7 +176,7 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   "sculpt.stroke": {
     name: "facet_sculpt_stroke",
     title: "Sculpt stroke",
-    description: "Apply sculpt brush dabs (object-local point + surface normal) to an object. Optional mask restricts the final result to part of the mesh (blends the end result of the whole stroke).",
+    description: "Sculpt brush dabs (local point + normal). Optional mask restricts the stroke result.",
   },
   "anim.createClip": {
     name: "facet_create_clip",
@@ -186,7 +189,7 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
     name: "facet_set_keyframe",
     title: "Set keyframe",
     description:
-      "Insert or replace a keyframe for one channel (position, rotation as Euler XYZ radians, or scale) of an object at a time in seconds. interp describes the motion toward the next key: linear, step, ease, easeIn, easeOut or bezier (with `bezier` handles).",
+      "Insert/replace a keyframe (position/rotation Euler XYZ radians/scale) at time seconds. interp = motion toward next key: linear/step/ease/easeIn/easeOut/bezier.",
   },
   "anim.keyObject": {
     name: "facet_key_object",
@@ -199,7 +202,7 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
     name: "facet_set_time",
     title: "Set playhead",
     description:
-      "Evaluate a clip at a time and apply the result to the animated objects' transforms (like moving the timeline playhead). Not an undo step. Note: object transforms keep the sampled pose afterwards.",
+      "Apply a clip's pose at a time to object transforms (playhead). Not an undo step; sampled pose stays afterwards.",
   },
   "anim.setKeys": { name: "facet_set_keyframes", title: "Set keyframes (bulk)", description: "Set many keyframes in one undoable command (max 2000)." },
 };
@@ -236,7 +239,8 @@ export const readToolSchemas = {
   }),
   facet_validate: z.strictObject({
     preset: z.enum(["roblox", "gltf", "none"]).optional().describe("Extra checks for an export target"),
-    objectId: z.string().min(1).max(64).optional(),
+    objectId: z.string().min(1).max(64).optional().describe("Validate only this object (not with cursor)"),
+    cursor: z.string().max(512).nullable().optional().describe("nextCursor from a previous facet_validate page (null/empty = first page); scene must be unchanged since (rev guard)"),
   }),
   facet_list_tools: z.strictObject({
     group: z.enum(["read", "build", "mesh", "anim", "io", "other"]).optional().describe("Only tools of this group (other = not in any group)"),
@@ -348,18 +352,19 @@ const readToolMeta: Record<ReadToolName, { title: string; description: string; r
   },
   facet_batch: {
     title: "Batch commands",
-    description: "Run many command tools atomically as ONE undo step and one revision. Reference earlier results with \"$0.id\". On failure everything rolls back and the failing index is reported. Prefer this for multi-part builds. Counts toward the rate limit once per command in the batch (150/minute per session), so keep batches at or under 150 commands and split larger builds.",
+    description: "Run command tools atomically: ONE undo/revision, \"$0.id\" references earlier results, failure rolls back all and reports the index. Prefer for multi-part builds. Rate limit counts per command (150/min) — split larger builds.",
     readOnly: false,
   },
   facet_snapshot: {
     title: "Scene snapshots",
-    description: "Save/list/restore/delete named snapshots of the whole scene in the session. Restore replaces the scene (clients reload) and clears undo history. Save before risky edits.",
+    description:
+      "Save/list/restore/delete scene snapshots (max 20, 50 MB total). Restore replaces scene, clears undo, first saves \"auto-pre-restore\" — restore aborts if that backup fails. Save before risky edits.",
     readOnly: false,
     destructive: true,
   },
   facet_validate: {
     title: "Validate scene",
-    description: "Check meshes for degenerate faces, open/non-manifold edges, inconsistent winding, bad indices and scale problems; preset adds Roblox/glTF export warnings. Run before exporting.",
+    description: "Check meshes for degenerate faces, open/non-manifold edges, inconsistent winding, bad indices and scale problems; preset adds Roblox/glTF export warnings. Large scenes validate in pages (~15k faces each): keep calling with the returned nextCursor until it is null. Run before exporting.",
     readOnly: true,
   },
   facet_groups: {
@@ -370,17 +375,17 @@ const readToolMeta: Record<ReadToolName, { title: string; description: string; r
   facet_list_tools: {
     title: "List tools",
     description:
-      "List the tools this session offers (name, title, group, one-line summary, read-only flag), optionally filtered by group or a search text, so you can discover what exists (e.g. repair, decimate, pack UVs) without reading every schema. includeSchemas adds input schemas.",
+      "List session tools (name/title/group/summary), filter by group or search text. includeSchemas adds input schemas.",
     readOnly: true,
   },
   facet_engine_info: {
     title: "Engine info",
-    description: "Versions of the Facet engines (core, texture, sculpt, anim, io, decimate, repair, protocol, engine), the project file format version and the server version. Use it to check what a connected Facet build supports.",
+    description: "Engine/file-format/server versions — check what this Facet build supports.",
     readOnly: true,
   },
   facet_measure: {
     title: "Measure scene",
-    description: "World bounds and size (metres and Roblox studs), per-object volume and surface area, and distance between two points when from/to are given. summary=true returns totals only (objectCount, totalFaces, totalTriangles) without the per-object list.",
+    description: "World bounds/size (metres + Roblox studs), per-object volume/area, from/to distance. summary=true: totals only.",
     readOnly: true,
   },
   facet_anim_preset: {
@@ -390,8 +395,8 @@ const readToolMeta: Record<ReadToolName, { title: string; description: string; r
   },
   facet_preview_animation: {
     title: "Preview animation",
-    description: "Render frames across a clip as images so you can check the motion. App must be foreground; leaves playhead at 0.",
-    readOnly: true,
+    description: "Render frames across a clip as images so you can check the motion. App must be foreground; moves the playhead and leaves the pose at t=0 (not read-only, not an undo step).",
+    readOnly: false,
   },
   facet_get_changes: {
     title: "Get changes",
@@ -402,7 +407,7 @@ const readToolMeta: Record<ReadToolName, { title: string; description: string; r
   facet_redo: { title: "Redo", description: "Redo the last undone change.", readOnly: false },
   facet_screenshot: {
     title: "Screenshot scene",
-    description: "Render the scene from the app and return a JPEG image (contact sheet for multiple views). Requires the Facet app open in the foreground. Use highlightFaces to see which faces indices refer to. View convention (Y up): front = camera on +Z looking toward -Z (sees the XY plane, +X to the right); side = camera on +X looking toward -X; top = camera on +Y looking down (-Z up in frame); perspective = from (+X,+Y,+Z). These are world axes, not the model's own front: a model built facing +X shows its side in the front view.",
+    description: "Render scene JPEG (contact sheet for multiple views); app must be foreground. highlightFaces marks face indices. Views (Y up, world axes): front = camera +Z looking -Z; side = +X looking -X; top = +Y looking down (-Z up in frame); perspective = (+X,+Y,+Z). A model facing +X shows its side in front view.",
     readOnly: true,
   },
   facet_set_camera: { title: "Set camera", description: "Move the user's viewport camera (preset view, explicit position/target, or frame an object).", readOnly: false },
@@ -413,7 +418,7 @@ const readToolMeta: Record<ReadToolName, { title: string; description: string; r
   facet_get_selection: { title: "Get selection", description: "Return the object and faces currently selected in the user's app.", readOnly: true },
   facet_query_faces: {
     title: "Query faces",
-    description: "Find face indices by criteria (world normal direction, bounding box, area, material) instead of guessing from a screenshot.",
+    description: "Find face indices by normal direction, bounding box, area or material.",
     readOnly: true,
   },
   facet_pick: {
@@ -435,6 +440,35 @@ function withIdempotencyKey(schema: Record<string, unknown>): Record<string, unk
   return { ...schema, properties };
 }
 
+/**
+ * Degree alternatives for rotation inputs, MCP layer only: the editor
+ * command (and therefore sync/replay) stays canonical Euler XYZ radians.
+ * Agents think in degrees and kept sending 90 meaning 90 radians; giving
+ * both forms is an error rather than a silent pick.
+ */
+const DEGREE_FIELDS: Record<string, { deg: string; rad: string }> = {
+  facet_add_object: { deg: "rotationDeg", rad: "rotation" },
+  facet_create_mesh: { deg: "rotationDeg", rad: "rotation" },
+  facet_transform_object: { deg: "rotationDeg", rad: "rotation" },
+  facet_array_object: { deg: "rotationStepDeg", rad: "rotationStep" },
+};
+
+function withDegreeField(name: string, schema: Record<string, unknown>): Record<string, unknown> {
+  const field = DEGREE_FIELDS[name];
+  if (!field) return schema;
+  const properties = {
+    ...((schema.properties as Record<string, unknown> | undefined) ?? {}),
+    [field.deg]: {
+      type: "array",
+      items: { type: "number" },
+      minItems: 3,
+      maxItems: 3,
+      description: `Euler XYZ in degrees; alternative to ${field.rad} (radians) — give only one`,
+    },
+  };
+  return { ...schema, properties };
+}
+
 export const toolDefinitions: ToolDefinition[] = [
   ...(Object.keys(commandShapes) as CommandType[]).map((type) => {
     const meta = toolForCommand[type];
@@ -442,7 +476,7 @@ export const toolDefinitions: ToolDefinition[] = [
       name: meta.name,
       title: meta.title,
       description: meta.description + IDEMPOTENCY_NOTE,
-      inputSchema: withIdempotencyKey(jsonSchema(z.strictObject(commandShapes[type]))),
+      inputSchema: withIdempotencyKey(withDegreeField(meta.name, jsonSchema(z.strictObject(commandShapes[type])))),
       annotations: { readOnlyHint: false, destructiveHint: meta.destructive ?? false },
     } satisfies ToolDefinition;
   }),
@@ -473,7 +507,20 @@ export type ToolParseResult = { ok: true; command: Command } | { ok: false; erro
 export function commandFromToolCall(name: string, args: unknown): ToolParseResult {
   const type = typeByTool.get(name);
   if (!type) return { ok: false, error: `Unknown tool: ${name}` };
-  const parsed = commandSchema.safeParse({ ...(typeof args === "object" && args ? args : {}), type });
+  const record: Record<string, unknown> = { ...(typeof args === "object" && args ? (args as Record<string, unknown>) : {}) };
+  const degreeField = DEGREE_FIELDS[name];
+  if (degreeField && degreeField.deg in record) {
+    if (degreeField.rad in record) {
+      return { ok: false, error: `Give only one of ${degreeField.rad} (radians) and ${degreeField.deg} (degrees)` };
+    }
+    const deg = record[degreeField.deg];
+    if (!Array.isArray(deg) || deg.length !== 3 || !deg.every((v) => typeof v === "number" && Number.isFinite(v))) {
+      return { ok: false, error: `${degreeField.deg} must be [x, y, z] degrees (finite numbers)` };
+    }
+    record[degreeField.rad] = deg.map((v) => (v * Math.PI) / 180);
+    delete record[degreeField.deg];
+  }
+  const parsed = commandSchema.safeParse({ ...record, type });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ") };
   }

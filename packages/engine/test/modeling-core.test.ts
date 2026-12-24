@@ -69,6 +69,15 @@ describe("modeling core", () => {
     expect(doc.objects.get(mirrorId)!.position).toEqual([-3, 1, 0]);
   });
 
+  it("transform/place on a live mirror copy are rejected, not silently ignored", () => {
+    const doc = new FacetDocument();
+    const { id } = run(doc, { type: "object.add", primitive: "cube", size: 1, position: [2, 0, 0] })!;
+    const { id: mirrorId } = run(doc, { type: "object.mirror", id, axis: "x", live: true })!;
+    expect(doc.execute({ type: "object.transform", id: mirrorId, position: [9, 9, 9] }).ok).toBe(false);
+    expect(doc.execute({ type: "object.placeOnSurface", id: mirrorId, point: [0, 0, 0], normal: [0, 1, 0] }).ok).toBe(false);
+    expect(doc.objects.get(mirrorId)!.position).toEqual([-2, 0, 0]);
+  });
+
   it("mirror apply merges mirrored geometry into one watertight object", () => {
     const doc = new FacetDocument();
     const { id } = run(doc, { type: "object.add", primitive: "cube", size: 1, position: [1, 0, 0] })!;
