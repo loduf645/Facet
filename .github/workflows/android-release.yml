@@ -45,16 +45,24 @@ jobs:
         with:
           gradle-version: "9.8.2" # samakan dengan gradle-wrapper.properties
 
-      - name: Resolve version name (tag v1.0.0 -> 1.0.0)
-        id: ver
-        run: echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      # versionCode = 11100 + nomor run: lantai versi supaya monoton lintas repo
-      # (run_number per-repo; build uji privat sudah mencapai 57, rilis publik
-      # tidak boleh lebih kecil atau Android menolak update menimpa).
-      # Dihitung di shell: expression GitHub Actions tidak mendukung aritmetika.
+      # versionCode deterministik dari versi, bukan run_number per-repo
+      # (audit 1.2.0). Tag v1.2.0 -> 12000; beta manual 1.2.0 ->
+      # 11900 + (run % 100). Mirror publik manual-only, tanpa secret.
       - name: Resolve version code
-        run: echo "FACET_VERSION_CODE=$((11100 + ${{ github.run_number }}))" >> "$GITHUB_ENV"
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            v="${{ github.ref_name }}"
+            v="${v#v}"
+            IFS=. read -r major minor patch <<< "$v"
+            code=$((major * 10000 + minor * 1000 + patch * 10))
+            name="$v"
+          else
+            code=$((11900 + ${{ github.run_number }} % 100))
+            name="1.2.0-beta.${{ github.run_number }}"
+          fi
+          echo "FACET_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "FACET_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          echo "versionName=$name versionCode=$code"
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck && pnpm -r test
@@ -89,7 +97,6 @@ jobs:
       - name: Build AAB (+ APK)
         working-directory: apps/mobile/android
         env:
-          FACET_VERSION_NAME: ${{ github.ref_type == 'tag' && steps.ver.outputs.name || format('1.1.1-beta.{0}', github.run_number) }}
           FACET_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
           FACET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           FACET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -109,7 +116,6 @@ jobs:
         with:
           name: facet-android
           path: |
-            apps/mobile/android/app/build/outputs/bundle/release/*.aab
             apps/mobile/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 7 # hemat kuota storage artifact
