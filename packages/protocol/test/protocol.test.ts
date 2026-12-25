@@ -25,7 +25,7 @@ describe("commands", () => {
       const shape = commandShapes[type as keyof typeof commandShapes];
       expect(shape).toBeTruthy();
     }
-    expect(Object.keys(commandShapes).length).toBe(54);
+    expect(Object.keys(commandShapes).length).toBe(56);
   });
 });
 

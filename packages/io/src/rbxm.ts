@@ -339,6 +339,7 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
   );
 
   if (mode === "meshpart") {
+    const usedNames = new Set<string>();
     for (const obj of objects) {
       if (obj.mesh.faceCount === 0) continue;
       const { min, max } = obj.mesh.bounds();
@@ -348,7 +349,15 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
         Math.max((max[1] - min[1]) * s, 0.001),
         Math.max((max[2] - min[2]) * s, 0.001),
       ];
-      const name = safeName(obj.name);
+      // Two objects with the same name must not overwrite each other's
+      // companion OBJ in the delivered file set.
+      let name = safeName(obj.name);
+      if (usedNames.has(name)) {
+        let n = 2;
+        while (usedNames.has(`${name}_${n}`)) n++;
+        name = `${name}_${n}`;
+      }
+      usedNames.add(name);
       instances.push({
         cls: "MeshPart",
         parent: 0,
@@ -367,7 +376,10 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
       // companion OBJ: centred on the part and scaled so 1 OBJ unit == 1 stud
       const local = obj.mesh.clone();
       local.positions = local.positions.map((p) => [(p[0] - center[0]) * s, (p[1] - center[1]) * s, (p[2] - center[2]) * s] as Vec3);
-      const objFile = exportObj([{ name, mesh: local }], { baseName: name }).find((f) => f.name.endsWith(".obj"))!;
+      // Roblox reads vertex colours and ignores MTL: companion OBJ must
+      // carry the colours and no mtllib/usemtl (audit 1.2.0 B1 — this
+      // call used to drop materials, so painted models arrived grey).
+      const objFile = exportObj([{ name, mesh: local, materials: obj.materials }], { baseName: name, vertexColors: true }).find((f) => f.name.endsWith(".obj"))!;
       files.push({ ...objFile, name: `${name}.obj` });
     }
   } else {

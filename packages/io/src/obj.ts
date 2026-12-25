@@ -30,17 +30,43 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
     const mesh = obj.mesh;
     lines.push(`o ${safeName(obj.name)}`);
     const scale = opts.scale ?? 1;
-    // a vertex shared by faces of different materials takes the first face's colour
-    const vertexMat = new Map<number, number>();
+    // Vertex colours bake BOTH the material base colour and the paint
+    // texture sampled at each face corner's UV (audit follow-up 25 Des:
+    // base colour alone exported painted models grey, because the paint
+    // lives in the texture). A vertex shared by several faces averages
+    // its corner colours, so seams blend instead of taking whichever
+    // face happened to come first.
+    const vertexColour = new Map<number, [number, number, number, number]>();
     if (opts.vertexColors) {
       mesh.faces.forEach((face, f) => {
-        for (const v of face) if (!vertexMat.has(v)) vertexMat.set(v, mesh.materialIds[f] ?? 0);
+        const material = obj.materials?.[mesh.materialIds[f] ?? 0];
+        const base = material?.baseColor ?? [0.8, 0.8, 0.8, 1];
+        const tex = material?.texture;
+        face.forEach((v, corner) => {
+          let r = base[0], g = base[1], b = base[2];
+          const uv = mesh.uvs?.[f]?.[corner];
+          if (tex && uv) {
+            const px = Math.min(tex.width - 1, Math.max(0, Math.floor(uv[0] * tex.width)));
+            const py = Math.min(tex.height - 1, Math.max(0, Math.floor((1 - uv[1]) * tex.height)));
+            const i = (py * tex.width + px) * 4;
+            const alpha = (tex.pixels[i + 3] ?? 255) / 255;
+            // Same compositing as the viewport/pipette: texture over
+            // white, multiplied by the material base colour.
+            r = ((tex.pixels[i] * alpha + 255 * (1 - alpha)) / 255) * base[0];
+            g = ((tex.pixels[i + 1] * alpha + 255 * (1 - alpha)) / 255) * base[1];
+            b = ((tex.pixels[i + 2] * alpha + 255 * (1 - alpha)) / 255) * base[2];
+          }
+          const acc = vertexColour.get(v) ?? [0, 0, 0, 0];
+          acc[0] += r; acc[1] += g; acc[2] += b; acc[3]++;
+          vertexColour.set(v, acc);
+        });
       });
     }
     mesh.positions.forEach((p, i) => {
       let line = `v ${num(p[0] * scale)} ${num(p[1] * scale)} ${num(p[2] * scale)}`;
       if (opts.vertexColors) {
-        const c = obj.materials?.[vertexMat.get(i) ?? 0]?.baseColor ?? [0.8, 0.8, 0.8, 1];
+        const acc = vertexColour.get(i);
+        const c = acc && acc[3] > 0 ? [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]] : [0.8, 0.8, 0.8];
         line += ` ${num(c[0])} ${num(c[1])} ${num(c[2])}`;
       }
       lines.push(line);
@@ -76,7 +102,7 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
         const material = obj.materials?.[matId];
         const matName = safeName(material?.name ?? `default_${matId}`);
         if (!opts.vertexColors) lines.push(`usemtl ${matName}`);
-        if (!writtenMaterials.has(matName)) {
+        if (!opts.vertexColors && !writtenMaterials.has(matName)) {
           writtenMaterials.add(matName);
           writeMaterial(mtl, files, matName, material);
         }
@@ -88,11 +114,11 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
     vtBase += uvCount;
   }
 
-  return [
-    { name: `${baseName}.obj`, mime: "model/obj", data: lines.join("\n") + "\n" },
-    { name: `${baseName}.mtl`, mime: "text/plain", data: mtl.join("\n") + "\n" },
-    ...files,
-  ];
+  const objFile = { name: `${baseName}.obj`, mime: "model/obj", data: lines.join("\n") + "\n" };
+  // Vertex-colour exports reference no MTL; returning an empty .mtl (and
+  // texture PNGs nothing points at) is litter in the user's folder.
+  if (opts.vertexColors) return [objFile];
+  return [objFile, { name: `${baseName}.mtl`, mime: "text/plain", data: mtl.join("\n") + "\n" }, ...files];
 }
 
 function writeMaterial(mtl: string[], files: ExportFile[], name: string, m: ExportMaterial | undefined): void {

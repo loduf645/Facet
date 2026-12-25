@@ -92,6 +92,34 @@ describe("obj", () => {
     expect(objects[0].mesh.signedVolume()).toBeCloseTo(64); // 8 * 2^3
   });
 
+  it("vertex colours bake the paint texture, not just the base colour", () => {
+    // 2x1 texture: left half red paint, right half blue; base colour is
+    // grey, so grey output would prove the texture was ignored (the
+    // painted-dragon bug found on device, 25 Des 2026).
+    const tex = {
+      name: "paint", width: 2, height: 1,
+      pixels: new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 255, 255]),
+    };
+    const mesh = createCube(2);
+    mesh.uvs = mesh.faces.map((face) => face.map((_, c) => [c % 2, 0.5] as [number, number]));
+    const files = exportObj(
+      [{ name: "Painted", mesh, materials: [{ name: "Grey", baseColor: [1, 1, 1, 1], metallic: 0, roughness: 0.5, texture: tex }] }],
+      { baseName: "painted", vertexColors: true },
+    );
+    const vLines = (files[0].data as string).split("\n").filter((l) => l.startsWith("v "));
+    const colours = vLines.map((l) => l.split(" ").slice(4).map(Number));
+    // Some vertices must carry red-dominant and some blue-dominant paint;
+    // none may be plain grey (which is what base-colour-only produced).
+    expect(colours.some(([r, g, b]) => r > 0.6 && b < 0.4)).toBe(true);
+    expect(colours.some(([r, g, b]) => b > 0.6 && r < 0.4)).toBe(true);
+    expect(colours.every(([r, g, b]) => Math.abs(r - g) > 0.05 || Math.abs(b - g) > 0.05)).toBe(true);
+  });
+
+  it("vertex-colour export returns no empty mtl", () => {
+    const files = exportObj([cubeObject()], { baseName: "vc", vertexColors: true });
+    expect(files.map((f) => f.name)).toEqual(["vc.obj"]);
+  });
+
   it("writes texture PNGs next to the mtl", () => {
     const tex = { name: "paint", width: 1, height: 1, pixels: new Uint8ClampedArray([1, 2, 3, 255]) };
     const files = exportObj([{ ...cubeObject(), materials: [{ ...red, texture: tex }] }], { baseName: "t" });
@@ -224,6 +252,21 @@ describe("rbxm", () => {
     const companion = importObj(files[1].data as string).objects[0].mesh.bounds();
     expect(companion.min[0]).toBeCloseTo(-4);
     expect(companion.max[0]).toBeCloseTo(4);
+  });
+
+  it("companion OBJ carries vertex colours, no mtllib, and same names dedupe", () => {
+    const files = exportRbxm([cubeObject(), cubeObject()], { modelName: "Test" });
+    const objs = files.filter((f) => f.name.endsWith(".obj"));
+    expect(objs.map((f) => f.name)).toEqual(["My_Cube.obj", "My_Cube_2.obj"]);
+    for (const f of objs) {
+      const text = f.data as string;
+      expect(text).not.toContain("mtllib");
+      expect(text).not.toContain("usemtl");
+      const vLines = text.split("\n").filter((l) => l.startsWith("v "));
+      for (const l of vLines) expect(l.split(" ")).toHaveLength(7);
+      expect(vLines.some((l) => l.endsWith("1 0 0"))).toBe(true); // red material survives
+    }
+    expect(files.some((f) => f.name.endsWith(".mtl"))).toBe(false);
   });
 
   it("starts with the documented header", () => {

@@ -60,6 +60,8 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   },
   "object.delete": { name: "facet_delete_object", title: "Delete object", description: "Delete an object from the scene.", destructive: true },
   "object.rename": { name: "facet_rename_object", title: "Rename object", description: "Rename an object." },
+  "object.setVisible": { name: "facet_set_object_visible", title: "Show/hide object", description: "Hide or show an object. Hidden objects are not rendered, picked, or exported, but stay in the scene." },
+  "object.setLocked": { name: "facet_set_object_locked", title: "Lock/unlock object", description: "Lock or unlock an object. Locked objects reject editing commands (transform/mesh/material/delete) until unlocked; rename, hide and unlock still work." },
   "object.duplicate": { name: "facet_duplicate_object", title: "Duplicate object", description: "Duplicate one object (id) or many at once (ids, one undo step), optionally shifted by offset; group=true also copies groups fully inside the duplicated set. Returns { id, ids } (id = first copy) and groupIds when group=true." },
   "object.mirror": { name: "facet_mirror_object", title: "Mirror object", description: "Mirror-copy across a plane on one axis (negative scale; winding flips on export). live=true: copy follows later source edits. apply=true: merge mirrored geometry into the source. Returns new id (source id for apply)." },
   "object.placeOnSurface": { name: "facet_place_on_surface", title: "Place on surface", description: "Snap an object onto a surface point (from facet_pick): origin to point + normal*offset, local +Y (or +Z with align=z) aligned to the normal. Place after smoothing the target so details do not float." },

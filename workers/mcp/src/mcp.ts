@@ -8,7 +8,7 @@ import { commandFromToolCall, isReadTool, readToolSchemas, splitIdempotencyKey, 
  * This file is runtime-agnostic so it can be unit tested without Workers.
  */
 
-export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.1.1" };
+export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.2.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_EXPORT_CHARS = 1_500_000;
 
@@ -257,7 +257,7 @@ const textResult = (value: unknown, isError = false) => ({
 /** Handles one JSON-RPC message. Returns null for notifications (no response expected). */
 export const TOOL_GROUPS: Record<string, string[]> = {
   read: ["facet_list_tools", "facet_engine_info", "facet_get_scene", "facet_get_mesh", "facet_screenshot", "facet_get_camera", "facet_get_selection", "facet_query_faces", "facet_pick", "facet_validate", "facet_measure", "facet_groups", "facet_get_changes", "facet_get_animation", "facet_set_camera", "facet_select_object"],
-  build: ["facet_add_object", "facet_delete_object", "facet_transform_object", "facet_duplicate_object", "facet_rename_object", "facet_mirror_object", "facet_place_on_surface", "facet_boolean", "facet_group_create", "facet_group_delete", "facet_group_set_objects", "facet_array_object", "facet_create_material", "facet_assign_material", "facet_batch", "facet_snapshot", "facet_undo", "facet_redo", "facet_adjust_texture", "facet_set_origin", "facet_apply_transform", "facet_create_mesh", "facet_update_material", "facet_set_material_texture", "facet_create_texture", "facet_paint_stroke", "facet_fill_texture", "facet_texture_add_layer", "facet_texture_delete_layer", "facet_texture_move_layer", "facet_texture_update_layer", "facet_texture_import_image"],
+  build: ["facet_add_object", "facet_delete_object", "facet_transform_object", "facet_duplicate_object", "facet_rename_object", "facet_set_object_visible", "facet_set_object_locked", "facet_mirror_object", "facet_place_on_surface", "facet_boolean", "facet_group_create", "facet_group_delete", "facet_group_set_objects", "facet_array_object", "facet_create_material", "facet_assign_material", "facet_batch", "facet_snapshot", "facet_undo", "facet_redo", "facet_adjust_texture", "facet_set_origin", "facet_apply_transform", "facet_create_mesh", "facet_update_material", "facet_set_material_texture", "facet_create_texture", "facet_paint_stroke", "facet_fill_texture", "facet_texture_add_layer", "facet_texture_delete_layer", "facet_texture_move_layer", "facet_texture_update_layer", "facet_texture_import_image"],
   mesh: ["facet_extrude_faces", "facet_inset_faces", "facet_bevel_faces", "facet_bevel_edges", "facet_delete_faces", "facet_subdivide", "facet_loop_cut", "facet_flip_normals", "facet_weld_vertices", "facet_unwrap_uv", "facet_pack_uvs", "facet_decimate", "facet_repair_mesh", "facet_proportional_move", "facet_deform_mesh", "facet_move_vertices", "facet_sculpt_stroke"],
   anim: ["facet_create_clip", "facet_set_keyframe", "facet_set_keyframes", "facet_key_object", "facet_delete_keyframe", "facet_anim_preset", "facet_set_time", "facet_preview_animation", "facet_get_animation", "facet_delete_clip", "facet_update_clip", "facet_move_keyframe"],
   io: ["facet_export", "facet_import_obj", "facet_notify", "facet_ask", "facet_snapshot"],

@@ -92,13 +92,15 @@ export class SessionDO extends DurableObject<Env> {
 
     if (path === "/init" && request.method === "POST") return this.init(request);
     if (!this.meta) return json({ error: "Session not found or expired" }, 404);
-    this.touch();
-
+    // No touch() here: an unauthenticated request that merely knows the
+    // sessionId must not extend the session's life (audit 1.2.0 — the
+    // 3-day auto-delete promise). Touch happens after auth succeeds.
     if (path === "/mcp") return this.mcp(request);
 
     // everything below is for the app and needs the app token
     const token = bearerToken(request);
     if (path !== "/ws" && !(await this.isApp(token))) return json({ error: "Unauthorized" }, 401);
+    if (path !== "/ws") this.touch();
 
     switch (path) {
       case "/ws":
@@ -198,6 +200,10 @@ export class SessionDO extends DurableObject<Env> {
   private async end(): Promise<Response> {
     this.ended = true;
     for (const ws of this.ctx.getWebSockets()) ws.close(1000, "session ended");
+    // A persist already past the ended gate would otherwise write chunks
+    // + meta back after deleteAll and resurrect the session (audit
+    // 1.2.0). Drain the chain first; new persists see ended and no-op.
+    await this.persistChain;
     await this.ctx.storage.deleteAll();
     this.meta = null;
     this.doc = null;
@@ -351,6 +357,7 @@ export class SessionDO extends DurableObject<Env> {
     if (!(await this.isAgent(bearerToken(request)))) {
       return json({ error: "Unauthorized" }, 401, { "WWW-Authenticate": 'Bearer realm="facet"' });
     }
+    this.touch(); // authenticated agent activity extends the session
     const declared = Number(request.headers.get("Content-Length") ?? 0);
     if (declared > LIMITS.maxMcpBodyChars) return json({ error: "Request too large" }, 413);
     const raw = await request.text();
@@ -450,7 +457,6 @@ export class SessionDO extends DurableObject<Env> {
     if (!this.meta) return void ws.close(1011, "session ended");
     if (typeof message !== "string") return void ws.close(1003, "text frames only");
     if (message.length > LIMITS.maxSocketMessageChars) return void ws.close(1009, "message too large");
-    this.touch();
 
     let raw: unknown;
     try {
@@ -472,10 +478,12 @@ export class SessionDO extends DurableObject<Env> {
         return void ws.close(4002, "unsupported protocol version");
       }
       if (!(await this.isApp(msg.token))) return void ws.close(4001, "unauthorized");
+      this.touch();
       ws.serializeAttachment({ ...state, authed: true } satisfies SocketState);
       return this.send(ws, { t: "welcome", v: PROTOCOL_VERSION, rev: this.meta.rev, hasDocument: this.meta.hasDoc });
     }
     if (!state.authed) return void ws.close(4001, "unauthorized");
+    this.touch();
     if (msg.t === "ping") return this.send(ws, { t: "pong" });
     if (msg.t === "viewResult") {
       const pending = this.pendingViews.get(msg.id);
@@ -559,6 +567,7 @@ export class SessionDO extends DurableObject<Env> {
       meta.generation = gen;
       meta.chunks = count;
       meta.docHash = await sha256Hex(textDoc);
+      if (this.ended) return; // end()/expiry owns storage now
       await this.ctx.storage.put("meta", meta);
       // Best-effort cleanup of the previous generation (and legacy unversioned chunks).
       const stale = Array.from({ length: prevChunks }, (_, i) => (prevGen === undefined ? `doc:${i}` : `doc:${prevGen}:${i}`));
@@ -580,6 +589,7 @@ export class SessionDO extends DurableObject<Env> {
     if (now - meta.lastActive > LIMITS.sessionIdleTtlMs) {
       this.ended = true;
       for (const ws of this.ctx.getWebSockets()) ws.close(1001, "session expired");
+      await this.persistChain; // same resurrection race as end()
       await this.ctx.storage.deleteAll();
       this.meta = null;
       this.doc = null;

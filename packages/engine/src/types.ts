@@ -28,6 +28,10 @@ export interface SceneObject {
   renderOrder?: number;
   /** Live mirror link: this object is a mirrored copy that follows its source. */
   mirrorOf?: { sourceId: string; axis: "x" | "y" | "z"; plane: number };
+  /** Hidden in viewport, picking and export. Absent = visible. */
+  visible?: boolean;
+  /** Locked against editing commands (rename/hide/unlock still allowed). Absent = unlocked. */
+  locked?: boolean;
 }
 
 /** Named collection of objects (organisation + statistics; no transform link). */

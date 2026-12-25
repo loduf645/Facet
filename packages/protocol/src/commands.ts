@@ -140,6 +140,8 @@ export const commandShapes = {
   "object.addMesh": objectAddMeshShape,
   "object.delete": { id },
   "object.rename": { id, name: z.string().min(1).max(120) },
+  "object.setVisible": { id, visible: z.boolean().describe("false hides the object in the viewport, picking and export; it stays in the scene") },
+  "object.setLocked": { id, locked: z.boolean().describe("true locks the object against editing commands until unlocked; rename/hide/unlock still work") },
   "object.duplicate": {
     id: id.optional().describe("Single object to duplicate (give exactly one of id / ids)"),
     ids: z.array(id).min(1).max(500).optional().describe("Many objects duplicated in one undo step (e.g. a whole car: body + wheels)"),
@@ -359,6 +361,8 @@ export const commandSchema = z.discriminatedUnion("type", [
   withType("object.addMesh"),
   withType("object.delete"),
   withType("object.rename"),
+  withType("object.setVisible"),
+  withType("object.setLocked"),
   withType("object.duplicate"),
   withType("object.mirror"),
   withType("object.placeOnSurface"),

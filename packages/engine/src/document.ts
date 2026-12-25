@@ -107,6 +107,10 @@ export interface FacetFile {
     slots: string[];
     renderOrder?: number;
     mirrorOf?: { sourceId: string; axis: "x" | "y" | "z"; plane: number };
+    /** Absent in older files and when visible. */
+    visible?: boolean;
+    /** Absent in older files and when unlocked. */
+    locked?: boolean;
   }[];
   materials: Material[];
   textures: { id: string; name: string; doc: TextureDocJSON }[];
@@ -476,6 +480,63 @@ export class FacetDocument {
         }
       }
     }
+    // Locked objects reject editing commands from every lane (human UI and
+    // MCP agent alike): a lock the agent could silently bypass would be a
+    // lie. Rename, hide/show, lock/unlock, duplicate (copy is unlocked)
+    // and group membership stay allowed.
+    const LOCK_GUARDED = new Set([
+      ...MIRROR_GUARDED,
+      "object.transform", "object.placeOnSurface", "object.delete",
+      "object.boolean", "object.array",
+    ]);
+    if (LOCK_GUARDED.has(cmd.type)) {
+      const ids = [
+        (cmd as { objectId?: string }).objectId ?? (cmd as { id?: string }).id,
+        (cmd as { otherId?: string }).otherId,
+      ];
+      for (const targetId of ids) {
+        const target = targetId ? this.objects.get(targetId) : undefined;
+        if (target?.locked) {
+          throw new CommandError(`"${target.name}" is locked; unlock it before editing`);
+        }
+      }
+    }
+    if (cmd.type === "object.mirror" && cmd.apply && this.objects.get(cmd.id)?.locked) {
+      throw new CommandError(`"${this.objects.get(cmd.id)!.name}" is locked; unlock it before editing`);
+    }
+    if (cmd.type === "anim.setKeys") {
+      for (const k of cmd.keys) {
+        const target = this.objects.get(k.objectId);
+        if (target?.locked) throw new CommandError(`"${target.name}" is locked; unlock it before editing`);
+      }
+    }
+    // Shared-resource lanes (audit 1.2.0): material/texture/clip commands
+    // carry no object id, so the guard above never saw them — an agent
+    // could repaint or recolour a locked object, or delete its keyframes.
+    // A lock that only covers geometry is a lie; reject when a locked
+    // object uses the material/texture or is tracked by the clip.
+    const lockedUsingMaterial = (materialId: string) =>
+      [...this.objects.values()].find((o) => o.locked && o.slots.includes(materialId));
+    const rejectLocked = (o: { name: string } | undefined) => {
+      if (o) throw new CommandError(`"${o.name}" is locked; unlock it before editing`);
+    };
+    if (cmd.type === "material.update") rejectLocked(lockedUsingMaterial(cmd.id));
+    if (cmd.type === "material.setTexture") rejectLocked(lockedUsingMaterial(cmd.materialId));
+    if (cmd.type.startsWith("texture.") && cmd.type !== "texture.create") {
+      const textureId = (cmd as { textureId: string }).textureId;
+      for (const m of this.materials.values()) {
+        if (m.textureId === textureId) rejectLocked(lockedUsingMaterial(m.id));
+      }
+      const paintTarget = (cmd as { objectId?: string }).objectId;
+      if (paintTarget) rejectLocked(this.objects.get(paintTarget)?.locked ? this.objects.get(paintTarget) : undefined);
+    }
+    if (cmd.type === "anim.deleteKey" || cmd.type === "anim.moveKey") {
+      rejectLocked(this.objects.get(cmd.objectId)?.locked ? this.objects.get(cmd.objectId) : undefined);
+    }
+    if (cmd.type === "anim.deleteClip" || cmd.type === "anim.updateClip") {
+      const clip = this.clips.get(cmd.id);
+      if (clip) for (const t of clip.tracks) rejectLocked(this.objects.get(t.objectId)?.locked ? this.objects.get(t.objectId) : undefined);
+    }
     switch (cmd.type) {
       case "object.add": {
         const kind = cmd.primitive;
@@ -539,6 +600,24 @@ export class FacetDocument {
         const prev = obj.name;
         return { changes: [{ undo: () => void (obj.name = prev), redo: () => void (obj.name = cmd.name) }] };
       }
+      case "object.setVisible": {
+        const obj = this.object(cmd.id);
+        const prev = obj.visible;
+        if ((prev !== false) === cmd.visible) return { changes: [], result: { visible: cmd.visible } };
+        return {
+          changes: [{ undo: () => void (obj.visible = prev), redo: () => void (obj.visible = cmd.visible ? undefined : false) }],
+          result: { visible: cmd.visible },
+        };
+      }
+      case "object.setLocked": {
+        const obj = this.object(cmd.id);
+        const prev = obj.locked;
+        if (!!prev === cmd.locked) return { changes: [], result: { locked: cmd.locked } };
+        return {
+          changes: [{ undo: () => void (obj.locked = prev), redo: () => void (obj.locked = cmd.locked ? true : undefined) }],
+          result: { locked: cmd.locked },
+        };
+      }
       case "object.duplicate": {
         // One object (id) or many (ids) in a single undo step, optionally
         // shifted by offset. group=true also copies every group whose
@@ -566,6 +645,8 @@ export class FacetDocument {
             scale: [...src.scale],
             slots: [...src.slots],
             mirrorOf: undefined,
+            visible: undefined,
+            locked: undefined,
           };
           changes.push(this.insertChange(copy));
         }
@@ -627,6 +708,8 @@ export class FacetDocument {
         const copy: SceneObject = {
           ...src, id, name: `${src.name} mirror`, mesh: src.mesh.clone(), position, rotation, scale,
           slots: [...src.slots],
+          visible: undefined,
+          locked: undefined,
           ...(cmd.live ? { mirrorOf: { sourceId: src.id, axis: cmd.axis, plane } } : { mirrorOf: undefined }),
         };
         return { changes: [this.insertChange(copy)], result: { id, ...(cmd.live ? { live: true } : {}) } };
@@ -1278,7 +1361,7 @@ export class FacetDocument {
   applyPose(clip: Clip, time: number): void {
     for (const [objectId, pose] of sampleClip(clip, time) as Map<string, Pose>) {
       const obj = this.objects.get(objectId);
-      if (!obj || obj.mirrorOf) continue; // copies follow their source, never a pose
+      if (!obj || obj.mirrorOf || obj.locked) continue; // copies follow their source; locked objects never move
       if (pose.position) obj.position = pose.position;
       if (pose.rotation) obj.rotation = pose.rotation;
       if (pose.scale) obj.scale = pose.scale;
@@ -1377,6 +1460,7 @@ export class FacetDocument {
     const wanted = objectIds ? new Set(objectIds) : null;
     const out: ExportObject[] = [];
     for (const obj of this.objects.values()) {
+      if (obj.visible === false) continue; // hidden objects never export
       if (wanted && !wanted.has(obj.id)) continue;
       const mesh = obj.mesh.clone();
       if (!opts.local) mesh.positions = mesh.positions.map((p) => applyTransform(p, obj.position, obj.rotation, obj.scale));
@@ -1535,6 +1619,8 @@ export class FacetDocument {
         slots: o.slots,
         ...(o.renderOrder ? { renderOrder: o.renderOrder } : {}),
         ...(o.mirrorOf ? { mirrorOf: o.mirrorOf } : {}),
+        ...(o.visible === false ? { visible: false } : {}),
+        ...(o.locked ? { locked: true } : {}),
       })),
       materials: [...this.materials.values()],
       textures: [...this.textures].map(([id, t]) => ({ id, name: t.name, doc: t.doc.toJSON() })),
@@ -1581,7 +1667,10 @@ export class FacetDocument {
       const mesh = EditMesh.fromJSON(o.mesh);
       const problems = mesh.validate();
       if (problems.length > 0) throw new Error(`Object "${o.name}" is corrupt: ${problems[0]}`);
-      objects.set(id, { id, name: o.name, mesh, position: o.position, rotation: o.rotation, scale: o.scale, slots: o.slots, renderOrder: o.renderOrder, mirrorOf: o.mirrorOf });
+      if ((o.visible !== undefined && typeof o.visible !== "boolean") || (o.locked !== undefined && typeof o.locked !== "boolean")) {
+        throw new Error(`Object "${o.name}" is corrupt: invalid visible/locked flag`);
+      }
+      objects.set(id, { id, name: o.name, mesh, position: o.position, rotation: o.rotation, scale: o.scale, slots: o.slots, renderOrder: o.renderOrder, mirrorOf: o.mirrorOf, visible: o.visible, locked: o.locked });
     }
     const textures = new Map<string, { name: string; doc: TextureDoc }>();
     const textureIds = new Set<string>();

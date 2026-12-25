@@ -1,6 +1,6 @@
 {
   "name": "@facet/protocol",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Facet command protocol: zod schemas for editor commands, sync messages and MCP tool definitions.",
