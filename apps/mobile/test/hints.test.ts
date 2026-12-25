@@ -30,7 +30,7 @@ describe("hintText fits the pill", () => {
   it("names the sculpt/paint target and keeps empty-state guidance", () => {
     expect(hintText("sculpt", true, true, "Buku", true, false)).toContain('Sculpting "Buku"')
     expect(hintText("paint", true, true, "PanelInset", true, false)).toContain('Painting "PanelInset" ·');
-    expect(hintText("paint", false, false, undefined, true, false)).toContain("add a shape");
+    expect(hintText("paint", false, false, undefined, true, false)).toContain("Add a shape below");
     expect(hintText("object", false, false, undefined, true, false)).toContain("add a shape");
   });
 });

@@ -118,7 +118,7 @@ export function createSliderGesture(
   initial: number,
   preview: (v: number) => void,
   commit: (v: number) => void,
-): { input(v: number): void; change(v: number): void } {
+): { input(v: number): void; change(v: number): void; setCommitted(v: number): void } {
   let committed = initial;
   return {
     input(v) {
@@ -128,6 +128,9 @@ export function createSliderGesture(
       if (v === committed) return;
       committed = v;
       commit(v);
+    },
+    setCommitted(v) {
+      committed = v;
     },
   };
 }
@@ -355,6 +358,36 @@ export function minZoomDistance(sceneRadius: number): number {
   return Math.min(2.5, Math.max(0.3, sceneRadius * 0.9));
 }
 
+export interface ProjectedVertex { index: number; x: number; y: number; depth: number }
+
+/**
+ * Nearest projected vertex within radiusPx. Vertices of the face actually
+ * under the finger win first (frontmost surface), then screen distance;
+ * near-ties go to the vertex closer to the camera. Touch target is the
+ * radius, much larger than the drawn dot.
+ */
+export function nearestProjectedVertex(
+  candidates: ProjectedVertex[],
+  x: number,
+  y: number,
+  radiusPx: number,
+  faceVertices?: ReadonlySet<number>,
+): number | null {
+  let best: ProjectedVertex | null = null;
+  let bestScore = Infinity;
+  for (const c of candidates) {
+    const d = Math.hypot(c.x - x, c.y - y);
+    if (d > radiusPx) continue;
+    const onFace = faceVertices?.has(c.index) ? 0 : 1;
+    const score = onFace * 1000 + d + c.depth * 0.01; // depth only breaks near-ties
+    if (score < bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  return best?.index ?? null;
+}
+
 export class Viewport {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
@@ -367,6 +400,7 @@ export class Viewport {
   /** Rebuild vs in-place counters: proof that paint/sculpt frames stay cheap (audit 6.2/6.6). */
   readonly stats = { nodeRebuilds: 0, inPlaceGeometryUpdates: 0, textureRefreshes: 0 };
   private selectionBox: THREE.Box3Helper | null = null;
+  private selectionBoxes: THREE.Box3Helper[] = [];
   private target = new THREE.Vector3(0, 0.5, 0);
   private yaw = 0.7;
   private pitch = 0.45;
@@ -381,6 +415,8 @@ export class Viewport {
   private readonly fingerprints = new Map<string, string>();
   private overlayKey = "";
   private overlayHolder: THREE.Group | null = null;
+  /** Vertex overlay point clouds + their vertex indices, for in-place sync during a drag. */
+  private vertexOverlay: { points: THREE.Points; indices: number[] }[] = [];
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly hooks: ViewportHooks) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
@@ -871,6 +907,7 @@ export class Viewport {
         node.position.set(...obj.position);
         node.rotation.set(obj.rotation[0], obj.rotation[1], obj.rotation[2], "XYZ");
         node.scale.set(...obj.scale);
+        node.visible = obj.visible !== false;
         for (const child of node.children) child.renderOrder = obj.renderOrder ?? 0;
       } else {
         this.rebuildNode(id);
@@ -1028,6 +1065,7 @@ export class Viewport {
     node.position.set(...obj.position);
     node.rotation.set(obj.rotation[0], obj.rotation[1], obj.rotation[2], "XYZ");
     node.scale.set(...obj.scale);
+    node.visible = obj.visible !== false;
 
     this.stats.nodeRebuilds++;
     node.userData.structure = meshStructureSignature(obj.mesh);
@@ -1088,7 +1126,8 @@ export class Viewport {
   }
 
   private rebuildOverlay(force = false): void {
-    const key = `${app.selectedObject ?? ""}|${app.mode}|${app.doc.version}|${app.selectKind}|${[...app.selectedFaces].join(",")}|${[...app.selectedEdges].join(",")}|${[...app.multiSelected].join(",")}`;
+    const vertexKey = app.selectedVertices.size <= 2000 ? [...app.selectedVertices].join(",") : `big${app.selectedVertices.size}`;
+    const key = `${app.selectedObject ?? ""}|${app.mode}|${app.doc.version}|${app.moveAxis}|${app.selectKind}|${[...app.selectedFaces].join(",")}|${[...app.selectedEdges].join(",")}|${vertexKey}|${[...app.multiSelected].join(",")}`;
     if (!force && key === this.overlayKey && this.overlayHolder) {
       const node = app.selectedObject ? this.nodes.get(app.selectedObject) : undefined;
       if (node) {
@@ -1102,12 +1141,14 @@ export class Viewport {
     this.overlayKey = key;
     this.overlayHolder = null;
     this.selectionBox = null;
+    this.selectionBoxes = [];
+    this.vertexOverlay = [];
     for (const child of [...this.overlay.children]) {
       this.overlay.remove(child);
       // Overlay geometry lives inside a holder Group; traverse or the
       // Box3Helper/edge-line GPU buffers leak on every rebuild.
       child.traverse((o) => {
-        if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
+        if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments || o instanceof THREE.Points) {
           o.geometry.dispose();
           (o.material as THREE.Material).dispose();
         }
@@ -1131,11 +1172,35 @@ export class Viewport {
       // Box is world-space; keep it unparented from holder transform by countering node
       // transform is overkill — rebuildOverlay runs on version/selection change anyway.
       const helper = new THREE.Box3Helper(box, 0xffa94d);
+      helper.userData.node = node;
       this.selectionBox = helper; // sculpt frames move this box in place
+      this.selectionBoxes = [helper];
       holder.add(helper);
       for (const extraId of app.multiSelected) {
         const extraNode = this.nodes.get(extraId);
-        if (extraNode) holder.add(new THREE.Box3Helper(new THREE.Box3().setFromObject(extraNode), 0x4dc3ff));
+        if (extraNode) {
+          const extra = new THREE.Box3Helper(new THREE.Box3().setFromObject(extraNode), 0x4dc3ff);
+          extra.userData.node = extraNode;
+          this.selectionBoxes.push(extra);
+          holder.add(extra);
+        }
+      }
+      if (app.mode === "object" && app.moveAxis !== "free") {
+        // Axis guide through the selected object while move is axis-locked.
+        const i = { x: 0, y: 1, z: 2 }[app.moveAxis];
+        const len = Math.max(this.sceneRadius() * 2, 4);
+        const a = [...obj.position] as [number, number, number];
+        const b = [...obj.position] as [number, number, number];
+        a[i] -= len;
+        b[i] += len;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([...a, ...b]), 3));
+        const line = new THREE.Line(
+          geo,
+          new THREE.LineBasicMaterial({ color: [0xff5a5a, 0x51d88a, 0x4da3ff][i], depthTest: false, transparent: true, opacity: 0.9, toneMapped: false }),
+        );
+        line.renderOrder = 998;
+        holder.add(line);
       }
       holder.position.set(0, 0, 0);
       holder.rotation.set(0, 0, 0);
@@ -1149,6 +1214,21 @@ export class Viewport {
       if (triCount <= 15000) holder.add(edgeLines(obj.mesh));
       if (app.selectedFaces.size > 0) holder.add(selectedFacesMesh(obj.mesh, app.selectedFaces));
       if (app.selectedEdges.size > 0) holder.add(selectedEdgesLines(obj.mesh, app.selectedEdges));
+      if (app.selectKind === "vertex") {
+        // All points (capped on dense meshes; picking still scans every
+        // vertex) plus selected points larger and drawn through the model
+        // so a selection never hides behind the surface it belongs to.
+        if (obj.mesh.vertexCount <= 30000) {
+          const all = vertexPoints(obj.mesh, obj.mesh.positions.map((_, i) => i), 0x59d0ff, 6, true);
+          holder.add(all.points);
+          this.vertexOverlay.push(all);
+        }
+        if (app.selectedVertices.size > 0) {
+          const sel = vertexPoints(obj.mesh, [...app.selectedVertices], 0xff8a3d, 12, false);
+          holder.add(sel.points);
+          this.vertexOverlay.push(sel);
+        }
+      }
       this.overlay.add(holder);
       this.overlayHolder = holder; // local-space geometry: safe to move with the node
     }
@@ -1166,7 +1246,7 @@ export class Viewport {
     for (const h of hits) {
       if (!(h.object instanceof THREE.Mesh) || h.faceIndex == null) continue;
       const id = h.object.parent?.userData.objectId as string | undefined;
-      if (!id) continue;
+      if (!id || app.doc.objects.get(id)?.visible === false) continue;
       const local = h.object.worldToLocal(h.point.clone());
       const normal = h.face?.normal ?? new THREE.Vector3(0, 1, 0);
       return {
@@ -1191,6 +1271,70 @@ export class Viewport {
     return this.raycaster.ray.intersectPlane(plane, new THREE.Vector3());
   }
 
+  /**
+   * Vertex under the finger on the selected object, within a 30px touch
+   * radius (the drawn dot is 6px). Null when no point is close enough.
+   */
+  pickVertex(clientX: number, clientY: number, hit?: Hit | null): number | null {
+    const obj = app.selectedObject ? app.doc.objects.get(app.selectedObject) : undefined;
+    const node = app.selectedObject ? this.nodes.get(app.selectedObject) : undefined;
+    if (!obj || !node) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    node.updateMatrixWorld(true);
+    const candidates: ProjectedVertex[] = [];
+    const v = new THREE.Vector3();
+    for (let i = 0; i < obj.mesh.positions.length; i++) {
+      const p = obj.mesh.positions[i];
+      v.set(p[0], p[1], p[2]).applyMatrix4(node.matrixWorld);
+      const depth = v.distanceTo(this.camera.position);
+      v.project(this.camera);
+      if (v.z > 1 || v.z < -1) continue;
+      candidates.push({
+        index: i,
+        x: rect.left + ((v.x + 1) / 2) * rect.width,
+        y: rect.top + ((1 - v.y) / 2) * rect.height,
+        depth,
+      });
+    }
+    const faceVertices =
+      hit && hit.objectId === obj.id && obj.mesh.faces[hit.face]
+        ? new Set(obj.mesh.faces[hit.face])
+        : undefined;
+    return nearestProjectedVertex(candidates, clientX, clientY, 30, faceVertices);
+  }
+
+  /** Screen positions of object-local points (box selection). */
+  projectLocalPoints(id: string, points: [number, number, number][]): { x: number; y: number; behind: boolean }[] {
+    const node = this.nodes.get(id);
+    if (!node) return points.map(() => ({ x: -1e9, y: -1e9, behind: true }));
+    const rect = this.canvas.getBoundingClientRect();
+    node.updateMatrixWorld(true);
+    const v = new THREE.Vector3();
+    return points.map((p) => {
+      v.set(p[0], p[1], p[2]).applyMatrix4(node.matrixWorld).project(this.camera);
+      return {
+        x: rect.left + ((v.x + 1) / 2) * rect.width,
+        y: rect.top + ((1 - v.y) / 2) * rect.height,
+        behind: v.z > 1 || v.z < -1,
+      };
+    });
+  }
+
+  /** In-place point-cloud sync while a vertex drag previews new positions. */
+  syncVertexOverlay(): void {
+    const obj = app.selectedObject ? app.doc.objects.get(app.selectedObject) : undefined;
+    if (!obj) return;
+    for (const { points, indices } of this.vertexOverlay) {
+      const attr = points.geometry.getAttribute("position") as THREE.BufferAttribute;
+      indices.forEach((vi, k) => {
+        const p = obj.mesh.positions[vi];
+        if (p) attr.setXYZ(k, p[0], p[1], p[2]);
+      });
+      attr.needsUpdate = true;
+    }
+    this.dirty = true;
+  }
+
   /** World-space size of one CSS pixel at the given local point (used to scale brushes). */
   worldPerPixel(distance: number): number {
     const h = this.canvas.clientHeight || 1;
@@ -1199,6 +1343,34 @@ export class Viewport {
 
   objectNode(id: string): THREE.Group | undefined {
     return this.nodes.get(id);
+  }
+
+  /**
+   * Move-drag preview: recompute each selection box from its node.
+   * Box3Helper.updateMatrixWorld() overwrites helper.position/scale from
+   * helper.box every frame (three 0.187), so offsetting position — the
+   * beta-64 attempt — is erased before render and the ghost box stays at
+   * the drag start. Recomputing from the node also stays correct under
+   * rotated/scaled parents, where a world-space delta translation would
+   * mix coordinate spaces. (Sonnet 5.6 problem-solving, beta-64 review;
+   * verified against node_modules three Box3Helper source.)
+   */
+  refreshSelectionBoxes(): void {
+    for (const helper of this.selectionBoxes) {
+      const node = helper.userData.node as THREE.Object3D | undefined;
+      if (!node) continue;
+      node.updateWorldMatrix(true, false);
+      helper.box.setFromObject(node);
+    }
+    this.dirty = true;
+  }
+
+  /** World-space point of an object-local position (vertex drag anchor). */
+  worldPoint(id: string, local: [number, number, number]): THREE.Vector3 | null {
+    const node = this.nodes.get(id);
+    if (!node) return null;
+    node.updateMatrixWorld(true);
+    return node.localToWorld(new THREE.Vector3(local[0], local[1], local[2]));
   }
 
   // ------------------------------------------------------------------ gestures
@@ -1231,6 +1403,8 @@ export class Viewport {
     let lastPinch = 0;
     let lastMid = { x: 0, y: 0 };
     let tapHit: Hit | null = null;
+    /** After a pinch, the remaining finger must not orbit until it lifts. */
+    let suppressOrbitUntilRelease = false;
     let longPressTimer: ReturnType<typeof setTimeout> | null = null;
     let longPressHintShown = false;
     const clearLongPress = () => {
@@ -1256,7 +1430,15 @@ export class Viewport {
         });
         // Orbit drags never reach the tools, so a model filling the screen
         // (Move on, sculpt, paint) can still be orbited from the edge strip.
-        drag = action === "orbit" ? null : this.hooks.pointerDown(e.clientX, e.clientY, tapHit);
+        // Exception: Edit/Points may claim a drag that starts on a point;
+        // the hook returns null elsewhere and the drag orbits as before.
+        const edgeOrbit = Math.min(e.clientX - rect.left, rect.right - e.clientX) <= EDGE_ORBIT_PX;
+        drag =
+          action !== "orbit"
+            ? this.hooks.pointerDown(e.clientX, e.clientY, tapHit)
+            : app.mode === "edit" && (app.selectKind === "vertex" || app.boxSelect) && !edgeOrbit
+              ? this.hooks.pointerDown(e.clientX, e.clientY, tapHit)
+              : null;
         if (drag) {
           // Hold-then-drag = orbit from anywhere on the model. The claimed
           // drag is cancelled, which restores its preview (move node, sculpt
@@ -1282,6 +1464,7 @@ export class Viewport {
           drag = null;
         }
         moved = 99;
+        suppressOrbitUntilRelease = true;
         const [a, b] = [...pointers.values()];
         lastPinch = Math.hypot(a.x - b.x, a.y - b.y);
         lastMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
@@ -1295,7 +1478,10 @@ export class Viewport {
       const dy = e.clientY - p.y;
       p.x = e.clientX;
       p.y = e.clientY;
-      moved += Math.abs(dx) + Math.abs(dy);
+      // Farthest distance from the down point, not accumulated path: small
+      // back-and-forth wobble used to add up past the tap threshold and
+      // eat careful taps. 99 is the pinch/long-press sentinel: keep it.
+      if (moved < 90) moved = Math.max(moved, Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y));
       if (moved >= LONG_PRESS_SLOP_PX) clearLongPress(); // a real drag keeps its tool
 
       if (pointers.size >= 2) {
@@ -1312,6 +1498,9 @@ export class Viewport {
         this.updateCamera();
         return;
       }
+      if (suppressOrbitUntilRelease) {
+        return; // pinch just ended: wait for every finger to lift
+      }
       if (drag) {
         drag.move(e.clientX, e.clientY);
       } else {
@@ -1324,6 +1513,7 @@ export class Viewport {
     const finish = (e: PointerEvent, cancelled: boolean) => {
       if (!pointers.delete(e.pointerId)) return;
       if (pointers.size > 0) return;
+      suppressOrbitUntilRelease = false;
       this.setInteracting(false);
       clearLongPress();
       if (drag) {
@@ -1332,7 +1522,9 @@ export class Viewport {
         drag = null;
         return;
       }
-      if (!cancelled && isTapGesture(moved, performance.now() - downAt.t)) this.hooks.tap(e.clientX, e.clientY, tapHit); // careful/slow taps count
+      // Re-pick at the release point: the finger may have settled on a
+      // neighbouring face/object since pointerdown.
+      if (!cancelled && isTapGesture(moved, performance.now() - downAt.t)) this.hooks.tap(e.clientX, e.clientY, this.pick(e.clientX, e.clientY));
     };
     c.addEventListener("pointerup", (e) => finish(e, false));
     c.addEventListener("pointercancel", (e) => finish(e, true));
@@ -1407,3 +1599,25 @@ function selectedFacesMesh(mesh: EditMesh, faces: Set<number>): THREE.Mesh {
   );
 }
 
+
+function vertexPoints(
+  mesh: EditMesh,
+  indices: number[],
+  color: number,
+  size: number,
+  depthTest: boolean,
+): { points: THREE.Points; indices: number[] } {
+  const pos = new Float32Array(indices.length * 3);
+  indices.forEach((vi, k) => {
+    const p = mesh.positions[vi];
+    if (p) pos.set(p, k * 3);
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  const points = new THREE.Points(
+    geo,
+    new THREE.PointsMaterial({ color, size, sizeAttenuation: false, depthTest, depthWrite: false, transparent: true, opacity: 0.95, toneMapped: false }),
+  );
+  if (!depthTest) points.renderOrder = 1000;
+  return { points, indices };
+}

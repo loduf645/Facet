@@ -53,6 +53,15 @@ interface Mounted<T> {
 
 /** Mounts scrim + panel into #sheet-root and wires Escape-to-cancel. */
 let dialogGateSeq = 0;
+const openDialogCancels: (() => void)[] = [];
+
+/** Cancels the topmost dialog (Android Back). True when one was open. */
+export function closeTopDialog(): boolean {
+  const cancel = openDialogCancels[openDialogCancels.length - 1];
+  if (!cancel) return false;
+  cancel();
+  return true;
+}
 function mount<T>(title: string, body: string | undefined, cancelValue: T): Mounted<T> & { promise: Promise<T> } {
   const root = document.getElementById("sheet-root") ?? document.body;
   const gateId = `dialog:${title}:${++dialogGateSeq}`;
@@ -74,8 +83,12 @@ function mount<T>(title: string, body: string | undefined, cancelValue: T): Moun
     resolveFn = res;
   });
   let settled = false;
+  const cancelSelf = () => resolve(cancelValue);
+  openDialogCancels.push(cancelSelf);
   const cleanup = () => {
     document.removeEventListener("keydown", onKey, true);
+    const i = openDialogCancels.indexOf(cancelSelf);
+    if (i >= 0) openDialogCancels.splice(i, 1);
     scrim.remove();
     setOverlayOpen(gateId, false);
   };

@@ -1,9 +1,9 @@
-import { distance, sub, dot, scale, add, normalize, rotateAroundAxis, type EditMesh, type Vec3 } from "@facet/core";
+import { distance, sub, dot, scale, add, normalize, proportionalWeights, rotateAroundAxis, type EditMesh, type Vec3 } from "@facet/core";
 import { applyTransform } from "@facet/engine";
 import { SculptSession } from "@facet/sculpt";
 import { StrokeSession, defaultBrush, seamBridgeWorthIt, uvSeamBreakNeeded } from "@facet/texture";
 import { activeClip, keySelected } from "./anim";
-import { app, edgeKeyOf, run, runBatch, select, selectedObject, setActiveDrag, toast, emit, undo } from "./state";
+import { app, edgeKeyOf, run, runBatch, select, selectedIds, selectedObject, setActiveDrag, toast, emit, undo } from "./state";
 import type { Command } from "@facet/protocol";
 import { decideGesture, type Drag, type Hit, type Viewport, type ViewportHooks } from "./viewport";
 
@@ -117,12 +117,51 @@ export function hitWorld(hit: Hit, obj: { position: Vec3; rotation: Vec3; scale:
   return { point, normal: normalize(n) };
 }
 
+/**
+ * Albedo colour under a hit: painted texture pixel (composited layers,
+ * multiplied by material colour like the renderer) or the material base
+ * colour, or the viewport default. Not the shaded screen pixel, so the
+ * picked colour paints back the same.
+ */
+export function sampleHitColor(hit: Hit): [number, number, number] | null {
+  const obj = app.doc.objects.get(hit.objectId);
+  if (!obj) return null;
+  const slot = obj.mesh.materialIds[hit.face] ?? 0;
+  const matId = obj.slots[slot];
+  const mat = matId ? app.doc.materials.get(matId) : undefined;
+  if (!mat) return [185, 190, 200];
+  const base: [number, number, number] = [
+    Math.round(mat.baseColor[0] * 255),
+    Math.round(mat.baseColor[1] * 255),
+    Math.round(mat.baseColor[2] * 255),
+  ];
+  const tex = mat.textureId ? app.doc.textures.get(mat.textureId) : undefined;
+  if (!tex || !hit.uv) return base;
+  const { width, height } = tex.doc;
+  const px = Math.min(width - 1, Math.max(0, Math.floor(hit.uv[0] * width)));
+  const py = Math.min(height - 1, Math.max(0, Math.floor((1 - hit.uv[1]) * height)));
+  const flat = tex.doc.flatten();
+  const i = (py * width + px) * 4;
+  const alpha = flat[i + 3] / 255;
+  return [0, 1, 2].map((k) =>
+    Math.round((flat[i + k] * alpha + 255 * (1 - alpha)) * (base[k] / 255)),
+  ) as [number, number, number];
+}
+
 export function createHooks(getViewport: () => Viewport): ViewportHooks {
   return {
     pointerDown(x, y, hit) {
       const vp = getViewport();
       const obj = selectedObject();
-      if (!obj || !hit || hit.objectId !== obj.id) return null;
+      if (!obj) return null;
+      if (app.mode === "paint" && app.paint.picking) return null; // tap samples, drag orbits
+      if (app.mode === "edit" && app.boxSelect) return boxDrag(vp, obj.id, x, y);
+      if (obj.locked && hit?.objectId === obj.id) {
+        toast(`"${obj.name}" is locked — unlock it in Menu → Objects`, "error");
+        return null;
+      }
+      if (app.mode === "edit" && app.selectKind === "vertex") return vertexDrag(vp, obj.id, x, y, hit);
+      if (!hit || hit.objectId !== obj.id) return null;
       // Same arbitration table as the viewport (edge strip / hold-then-drag
       // orbit is decided there before this hook is called).
       const action = decideGesture({ pointerCount: 1, hitSelected: true, mode: app.mode, moveTool: app.moveTool, edgeDistancePx: Infinity });
@@ -132,7 +171,21 @@ export function createHooks(getViewport: () => Viewport): ViewportHooks {
       return null;
     },
 
-    tap(_x, _y, hit) {
+    tap(x, y, hit) {
+      if (app.mode === "paint" && app.paint.picking) {
+        app.paint.picking = false;
+        const rgb = hit ? sampleHitColor(hit) : null;
+        if (rgb) {
+          app.paint.color = rgb;
+          app.paint.erase = false;
+          const hex = rgb.map((c) => c.toString(16).padStart(2, "0")).join("").toUpperCase();
+          toast(`Picked #${hex}`);
+        } else {
+          toast("No colour picked — tap the model surface", "error");
+        }
+        emit();
+        return;
+      }
       // Place on surface: the next tap on another object's surface is the
       // target. Empty-space taps keep it armed (orbiting to find the spot
       // must not cancel); tapping the object itself explains, not places.
@@ -189,19 +242,28 @@ export function createHooks(getViewport: () => Viewport): ViewportHooks {
         return;
       }
       if (!hit) {
+        // Object/Animate: tap empty deselects. Edit: a missed tap must not
+        // wipe a face/edge selection built tap by tap -- Clear is explicit.
         if (app.mode === "object" || app.mode === "animate") select(null);
-        else if (app.mode === "edit" && (app.selectedFaces.size > 0 || app.selectedEdges.size > 0)) {
-          app.selectedFaces = new Set();
-          app.selectedEdges = new Set();
-          emit();
-        }
         return;
       }
       if (hit.objectId !== selected) {
+        const target = app.doc.objects.get(hit.objectId);
+        if (target?.locked) {
+          toast(`"${target.name}" is locked — unlock it in Menu → Objects`, "error");
+          return;
+        }
         select(hit.objectId);
         return;
       }
-      if (app.mode === "edit" && app.selectKind === "edge") {
+      if (app.mode === "edit" && app.selectKind === "vertex") {
+        const v = getViewport().pickVertex(x, y, hit);
+        if (v === null) return; // missed every point: keep the selection
+        const vertices = new Set(app.selectedVertices);
+        if (!vertices.delete(v)) vertices.add(v);
+        app.selectedVertices = vertices;
+        emit();
+      } else if (app.mode === "edit" && app.selectKind === "edge") {
         const obj = selectedObject()!;
         const [a, b] = nearestEdge(obj.mesh, hit.face, hit.localPoint);
         const edges = new Set(app.selectedEdges);
@@ -220,25 +282,73 @@ export function createHooks(getViewport: () => Viewport): ViewportHooks {
 }
 
 let autoKeyToastShown = false;
+
+/**
+ * Axis-lock + grid-snap for an object-move delta (world space). Snap lands
+ * the primary object's position on step multiples; the whole multi-selection
+ * shares the adjusted delta so relative placement never changes.
+ */
+export function constrainMoveDelta(
+  from: Vec3,
+  delta: Vec3,
+  axis: "free" | "x" | "y" | "z",
+  snapStep: number | null,
+): Vec3 {
+  const out: Vec3 = [...delta] as Vec3;
+  if (axis !== "free") {
+    const i = { x: 0, y: 1, z: 2 }[axis];
+    for (let k = 0; k < 3; k++) if (k !== i) out[k] = 0;
+  }
+  if (snapStep && snapStep > 0) {
+    for (let k = 0; k < 3; k++) {
+      if (axis !== "free" && k !== { x: 0, y: 1, z: 2 }[axis]) continue;
+      out[k] = Math.round((from[k] + out[k]) / snapStep) * snapStep - from[k];
+    }
+  }
+  return out;
+}
 function moveDrag(vp: Viewport, id: string, x: number, y: number): Drag | null {
   const node = vp.objectNode(id);
   if (!node) return null;
   const startPos = node.position.clone();
   const start = vp.screenToPlane(x, y, startPos);
   if (!start) return null;
-  let latest = startPos.clone();
+  // Multi-selection drags together (Object mode): every selected object
+  // previews by the same delta and commits as ONE batch = one Undo.
+  // Live-mirror copies are excluded: they follow their source, and the
+  // engine rejects direct transforms on them (which would fail the batch).
+  const ids = app.mode === "object"
+    ? selectedIds().filter((oid) => !app.doc.objects.get(oid)?.mirrorOf)
+    : [id];
+  const movers = (ids.includes(id) ? ids : [id])
+    .map((oid) => ({ oid, node: vp.objectNode(oid), from: vp.objectNode(oid)?.position.clone() }))
+    .filter((m): m is { oid: string; node: NonNullable<typeof m.node>; from: NonNullable<typeof m.from> } => !!m.node && !!m.from);
+  let delta = startPos.clone().sub(startPos); // zero vector, same type
   setActiveDrag({ objectId: id, kind: "move" });
   return {
     move(mx, my) {
       const p = vp.screenToPlane(mx, my, startPos);
       if (!p) return;
-      latest = startPos.clone().add(p.sub(start));
-      node.position.copy(latest);
+      const raw = p.sub(start);
+      const constrained = constrainMoveDelta(
+        [startPos.x, startPos.y, startPos.z],
+        [raw.x, raw.y, raw.z],
+        app.mode === "animate" ? "free" : app.moveAxis,
+        app.mode === "animate" || !app.snap.on ? null : app.snap.step,
+      );
+      delta = raw.set(constrained[0], constrained[1], constrained[2]);
+      for (const m of movers) m.node.position.copy(m.from).add(delta);
+      vp.refreshSelectionBoxes();
       vp.requestRender();
     },
     end() {
-      if (latest.distanceTo(startPos) >= 1e-6) {
-        run({ type: "object.transform", id, position: [latest.x, latest.y, latest.z] });
+      if (delta.length() >= 1e-6) {
+        const cmds: Command[] = movers.map((m) => {
+          const to = m.from.clone().add(delta);
+          return { type: "object.transform", id: m.oid, position: [to.x, to.y, to.z] as [number, number, number] };
+        });
+        if (cmds.length === 1) run(cmds[0]);
+        else runBatch(cmds);
         if (app.mode === "animate" && app.anim.autoKey && activeClip()) {
           keySelected(["position"]);
           if (!autoKeyToastShown) {
@@ -250,9 +360,233 @@ function moveDrag(vp: Viewport, id: string, x: number, y: number): Drag | null {
       setActiveDrag(null);
     },
     cancel() {
-      node.position.copy(startPos);
+      for (const m of movers) m.node.position.copy(m.from);
+      vp.refreshSelectionBoxes();
       vp.requestRender();
       setActiveDrag(null);
+    },
+  };
+}
+
+
+/**
+ * World-space drag delta -> object-local delta. Axis lock applies in world
+ * axes (the gizmo axes the user sees), then the delta is un-rotated
+ * (forward is Rz, then Ry, then Rx) and un-scaled.
+ */
+export function worldDeltaToLocal(
+  delta: Vec3,
+  rotation: Vec3,
+  objectScale: Vec3,
+  axis: "free" | "x" | "y" | "z",
+): Vec3 {
+  let d: Vec3 = [...delta] as Vec3;
+  if (axis !== "free") {
+    const i = { x: 0, y: 1, z: 2 }[axis];
+    d = [0, 0, 0];
+    d[i] = delta[i];
+  }
+  d = rotateAroundAxis(d, [1, 0, 0], -rotation[0]);
+  d = rotateAroundAxis(d, [0, 1, 0], -rotation[1]);
+  d = rotateAroundAxis(d, [0, 0, 1], -rotation[2]);
+  return [d[0] / (objectScale[0] || 1), d[1] / (objectScale[1] || 1), d[2] / (objectScale[2] || 1)];
+}
+
+function vertexDrag(vp: Viewport, id: string, x: number, y: number, hit: Hit | null): Drag | null {
+  const obj = app.doc.objects.get(id);
+  if (!obj) return null;
+  const grabbed = vp.pickVertex(x, y, hit);
+  if (grabbed === null) return null; // not on a point: the drag orbits
+  if (obj.mirrorOf) {
+    toast("This is a live mirror copy — edit the source object's points", "error");
+    return null;
+  }
+  // Grabbing an unselected point moves just it; grabbing a selected point
+  // moves the whole selection. Either way the preview is positions-only
+  // and the commit is ONE command = one Undo (sculpt pattern).
+  const wasSelected = app.selectedVertices.has(grabbed);
+  const prevSelection = app.selectedVertices;
+  if (!wasSelected) {
+    app.selectedVertices = new Set([grabbed]);
+    emit();
+  }
+  const selected = [...app.selectedVertices];
+  const original = obj.mesh.positions.map((p) => [p[0], p[1], p[2]] as Vec3);
+  const axis = app.vertexAxis;
+  const soft = app.proportional.on;
+  const radius = Math.max(1e-6, app.proportional.radius * diagonal(obj.mesh));
+  const weights = soft ? proportionalWeights(obj.mesh, selected, radius, "smooth") : null;
+  const anchor = vp.worldPoint(id, original[grabbed]);
+  if (!anchor) return null;
+  const start = vp.screenToPlane(x, y, anchor);
+  if (!start) return null;
+  let localDelta: Vec3 = [0, 0, 0];
+  let moved = false;
+  setActiveDrag({ objectId: id, kind: "vertex" });
+
+  const restore = () => {
+    obj.mesh.positions = original.map((p) => [p[0], p[1], p[2]] as Vec3);
+  };
+  const preview = () => {
+    if (weights) {
+      for (let i = 0; i < original.length; i++) {
+        const w = weights[i];
+        if (w <= 0) continue;
+        const o = original[i];
+        obj.mesh.positions[i] = [o[0] + localDelta[0] * w, o[1] + localDelta[1] * w, o[2] + localDelta[2] * w];
+      }
+    } else {
+      for (const i of selected) {
+        const o = original[i];
+        obj.mesh.positions[i] = [o[0] + localDelta[0], o[1] + localDelta[1], o[2] + localDelta[2]];
+      }
+    }
+    vp.refreshObjectGeometry(id);
+    vp.syncVertexOverlay();
+    vp.requestRender();
+  };
+  return {
+    move(mx, my) {
+      const p = vp.screenToPlane(mx, my, anchor);
+      if (!p) return;
+      const world = p.sub(start);
+      localDelta = worldDeltaToLocal([world.x, world.y, world.z], obj.rotation, obj.scale, axis);
+      if (Math.hypot(...localDelta) > 1e-9) moved = true;
+      preview();
+    },
+    end() {
+      restore();
+      if (moved && Math.hypot(...localDelta) >= 1e-9) {
+        const res = soft
+          ? run({ type: "mesh.proportionalTranslate", id, vertices: selected, delta: localDelta, radius, falloff: "smooth" })
+          : run({ type: "mesh.translateVertices", id, vertices: selected, delta: localDelta });
+        if (!res.ok) {
+          vp.refreshObjectGeometry(id);
+          vp.syncVertexOverlay();
+        }
+      } else {
+        // A tap (no drag): grabbing an unselected point selected it at
+        // pointerdown; tapping a selected point toggles it off.
+        if (wasSelected) {
+          const next = new Set(app.selectedVertices);
+          next.delete(grabbed);
+          app.selectedVertices = next;
+          emit();
+        }
+        vp.refreshObjectGeometry(id);
+        vp.syncVertexOverlay();
+      }
+      setActiveDrag(null);
+    },
+    cancel() {
+      // Long-press orbit / second finger: preview and grab-selection undo.
+      restore();
+      if (!wasSelected) {
+        app.selectedVertices = prevSelection;
+        emit();
+      }
+      vp.refreshObjectGeometry(id);
+      vp.syncVertexOverlay();
+      setActiveDrag(null);
+    },
+  };
+}
+
+
+/**
+ * Box selection (Edit): drag a rectangle, everything whose centre/point
+ * falls inside joins the current selection (Clear is explicit, like tap
+ * selection). One-shot: the tool disarms after use or cancel so a later
+ * orbit drag never surprises. Back-side components inside the rectangle
+ * are included, matching Blender's default box select.
+ */
+export function insideBox(
+  points: { x: number; y: number; behind: boolean }[],
+  box: { left: number; top: number; right: number; bottom: number },
+): number[] {
+  const out: number[] = [];
+  points.forEach((p, i) => {
+    if (!p.behind && p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom) out.push(i);
+  });
+  return out;
+}
+
+function boxDrag(vp: Viewport, id: string, x: number, y: number): Drag | null {
+  const obj = app.doc.objects.get(id);
+  if (!obj) return null;
+  const el = document.createElement("div");
+  el.style.cssText =
+    "position:fixed;z-index:30;pointer-events:none;border:1.5px solid #59d0ff;background:rgba(89,208,255,.14);border-radius:4px;";
+  document.body.append(el);
+  let cur = { x, y };
+  const draw = () => {
+    const left = Math.min(x, cur.x);
+    const top = Math.min(y, cur.y);
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    el.style.width = `${Math.abs(cur.x - x)}px`;
+    el.style.height = `${Math.abs(cur.y - y)}px`;
+  };
+  draw();
+  setActiveDrag({ objectId: id, kind: "move" });
+  const finish = (commit: boolean) => {
+    el.remove();
+    app.boxSelect = false;
+    if (commit && Math.abs(cur.x - x) >= 8 && Math.abs(cur.y - y) >= 8) {
+      const box = {
+        left: Math.min(x, cur.x),
+        top: Math.min(y, cur.y),
+        right: Math.max(x, cur.x),
+        bottom: Math.max(y, cur.y),
+      };
+      const mesh = obj.mesh;
+      if (app.selectKind === "vertex") {
+        const picked = insideBox(vp.projectLocalPoints(id, mesh.positions), box);
+        app.selectedVertices = new Set([...app.selectedVertices, ...picked]);
+        toast(`Selected ${app.selectedVertices.size} point${app.selectedVertices.size === 1 ? "" : "s"}`);
+      } else if (app.selectKind === "edge") {
+        const edges: [number, number][] = [];
+        const seen = new Set<string>();
+        for (const face of mesh.faces) {
+          for (let i = 0; i < face.length; i++) {
+            const a = face[i];
+            const b = face[(i + 1) % face.length];
+            const key = edgeKeyOf(a, b);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            edges.push([a, b]);
+          }
+        }
+        const screen = vp.projectLocalPoints(id, mesh.positions);
+        const inBox = new Set(insideBox(screen, box));
+        // Any endpoint inside counts: a box over part of a long edge must
+        // select it, not only boxes covering its exact midpoint.
+        const picked = edges.flatMap(([a, b], i) => (inBox.has(a) || inBox.has(b) ? [i] : []));
+        app.selectedEdges = new Set([...app.selectedEdges, ...picked.map((i) => edgeKeyOf(edges[i][0], edges[i][1]))]);
+        toast(`Selected ${app.selectedEdges.size} edge${app.selectedEdges.size === 1 ? "" : "s"}`);
+      } else {
+        const screen = vp.projectLocalPoints(id, mesh.positions);
+        const inBox = new Set(insideBox(screen, box));
+        // Any corner inside counts (beta-63: a box over half a cube face
+        // selected 0 faces because only the centre was tested).
+        const picked = mesh.faces.flatMap((face, i) => (face.some((v) => inBox.has(v)) ? [i] : []));
+        app.selectedFaces = new Set([...app.selectedFaces, ...picked]);
+        toast(`Selected ${app.selectedFaces.size} face${app.selectedFaces.size === 1 ? "" : "s"}`);
+      }
+    }
+    emit();
+    setActiveDrag(null);
+  };
+  return {
+    move(mx, my) {
+      cur = { x: mx, y: my };
+      draw();
+    },
+    end() {
+      finish(true);
+    },
+    cancel() {
+      finish(false);
     },
   };
 }

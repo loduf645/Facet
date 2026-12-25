@@ -24,26 +24,72 @@ const native = () => Capacitor.isNativePlatform();
 
 // ------------------------------------------------------------------ delivering files to the user
 
+/** The user declined to replace existing files: not an error, no toast spam. */
+export class DeliverCancelled extends Error {
+  constructor() {
+    super("Cancelled");
+    this.name = "DeliverCancelled";
+  }
+}
+
 /**
  * Saves files straight into the public Documents/Facet folder on Android
  * (visible in any file manager, no share sheet), plain downloads in a
  * browser. Returns where they landed, for the toast. Falls back to the
  * app-specific external folder if Documents is not writable.
+ *
+ * With confirmOverwrite, existing files are named in a confirmation first:
+ * save/export used to replace a same-named project (or a name that collides
+ * after safeName, "My Model!" vs "My Model?") without a word. A write that
+ * fails mid-set removes the new partial files it just created in that
+ * folder, so a fallback never leaves a mixed old/new set behind.
  */
-export async function deliverFiles(files: ExportFile[], _title: string): Promise<string> {
+export async function deliverFiles(
+  files: ExportFile[],
+  _title: string,
+  opts?: { confirmOverwrite?: boolean },
+): Promise<string> {
   if (native()) {
     for (const directory of [Directory.Documents, Directory.External]) {
+      const paths = files.map((f) => `Facet/${safeName(f.name, "file")}`);
+      const existing: string[] = [];
+      for (const [i, path] of paths.entries()) {
+        try {
+          await Filesystem.stat({ path, directory });
+          existing.push(files[i].name);
+        } catch {
+          /* does not exist yet */
+        }
+      }
+      if (opts?.confirmOverwrite && existing.length > 0) {
+        const ok = await confirmDialog({
+          title: "Replace existing file?",
+          body: `${existing.join(", ")} already exists in ${directory === Directory.Documents ? "Documents/Facet" : "the app folder"}. Replace ${existing.length === 1 ? "it" : "them"}? The old ${existing.length === 1 ? "file is" : "files are"} lost.`,
+          confirmLabel: "Replace",
+          danger: true,
+        });
+        if (!ok) throw new DeliverCancelled();
+      }
+      const writtenNew: string[] = [];
       try {
-        for (const f of files) {
-          const path = `Facet/${safeName(f.name, "file")}`;
+        for (const [i, f] of files.entries()) {
+          const path = paths[i];
           await Filesystem.writeFile(
             typeof f.data === "string"
               ? { path, data: f.data, directory, encoding: Encoding.UTF8, recursive: true }
               : { path, data: bytesToBase64(f.data), directory, recursive: true },
           );
+          if (!existing.includes(f.name)) writtenNew.push(path);
         }
         return directory === Directory.Documents ? "Documents/Facet" : "Android/data app folder/Facet";
-      } catch {
+      } catch (e) {
+        if (e instanceof DeliverCancelled) throw e;
+        // Remove only files this attempt created; pre-existing files that
+        // were already replaced cannot be restored, but no new partial set
+        // is left next to them.
+        for (const path of writtenNew) {
+          try { await Filesystem.deleteFile({ path, directory }); } catch { /* best effort */ }
+        }
         // try the next location
       }
     }
@@ -83,7 +129,7 @@ export async function shareProject(): Promise<void> {
 }
 
 /** .facet files this app saved into Documents/Facet (newest first). */
-export async function listSavedProjects(): Promise<{ name: string; directory: Directory }[]> {
+export async function listSavedProjects(): Promise<{ name: string; directory: Directory; mtime: number }[]> {
   if (!native()) return [];
   const found: { name: string; directory: Directory; mtime: number }[] = [];
   for (const directory of [Directory.Documents, Directory.External]) {
@@ -96,7 +142,7 @@ export async function listSavedProjects(): Promise<{ name: string; directory: Di
       // folder does not exist yet
     }
   }
-  return found.sort((a, b) => b.mtime - a.mtime).map(({ name, directory }) => ({ name, directory }));
+  return found.sort((a, b) => b.mtime - a.mtime);
 }
 
 export async function openSavedProject(name: string, directory: Directory): Promise<void> {
@@ -173,14 +219,30 @@ export async function readAutosave(): Promise<string | null> {
 }
 export const readPrevAutosave = (): Promise<string | null> => readSlot(AUTOSAVE_PREV);
 
-/** Parks the current scene in the backup slot before something replaces it. */
-export async function backupCurrentScene(): Promise<void> {
-  if (app.doc.objects.size === 0) return;
+/**
+ * Parks the current scene in the backup slot before something replaces it.
+ * Returns false when the write failed: callers promised the user a backup,
+ * so they must ask before continuing without one instead of silently
+ * discarding the only copy.
+ */
+export async function backupCurrentScene(): Promise<boolean> {
+  if (app.doc.objects.size === 0) return true;
   // Name only after the scene itself is stored, so a failed write cannot
   // leave the backup name pointing at the previous backup's data.
-  if (await writeSlot(AUTOSAVE_PREV, app.doc.serialize())) {
-    try { localStorage.setItem(PREV_NAME_KEY, project.name); } catch { /* ignore */ }
-  }
+  if (!(await writeSlot(AUTOSAVE_PREV, app.doc.serialize()))) return false;
+  try { localStorage.setItem(PREV_NAME_KEY, project.name); } catch { /* ignore */ }
+  return true;
+}
+
+/** Backup, or explicit user consent to continue without one. False = abort. */
+export async function backupOrConfirm(): Promise<boolean> {
+  if (await backupCurrentScene()) return true;
+  return confirmDialog({
+    title: "Backup failed",
+    body: "The current scene could not be backed up (storage may be full). Continue without a backup? The current scene will be lost.",
+    confirmLabel: "Continue without backup",
+    danger: true,
+  });
 }
 
 /** Swaps the current scene with the backup slot (Restore previous scene in the menu). */
@@ -199,7 +261,7 @@ export async function restorePrevScene(): Promise<void> {
   } catch {
     return void toast("The saved previous scene is damaged and cannot be restored", "error");
   }
-  await backupCurrentScene();
+  if (!(await backupOrConfirm())) return;
   app.doc.load(prev);
   setProjectName(prevName);
   select(null);
@@ -235,7 +297,7 @@ async function openProjectText(text: string, fileName: string): Promise<void> {
     body: `Replace the current scene with "${fileName}"? The current scene is kept as a backup (Menu → Restore previous scene).`,
     confirmLabel: "Open",
   }))) return;
-  await backupCurrentScene();
+  if (!(await backupOrConfirm())) return;
   app.doc.load(text);
   setProjectName(fileName.replace(/\.facet$/i, ""));
   select(null);
@@ -243,10 +305,18 @@ async function openProjectText(text: string, fileName: string): Promise<void> {
   toast(`Opened ${fileName}`);
 }
 
+/** Reject absurd files before reading them into WebView memory (parsers cap geometry, but too late). */
+const MAX_PICK_BYTES = 128 * 1024 * 1024;
+function tooLarge(file: File): boolean {
+  if (file.size <= MAX_PICK_BYTES) return false;
+  toast(`"${file.name}" is ${(file.size / 1048576).toFixed(0)} MB — too large for Facet to open safely (limit 128 MB).`, "error", { durationMs: 7000 });
+  return true;
+}
+
 /** Browse-anywhere fallback (system picker); the in-app list is the main path. */
 export async function openProject(): Promise<void> {
   const file = await pickFile(".facet,application/json");
-  if (!file) return;
+  if (!file || tooLarge(file)) return;
   try {
     await openProjectText(await file.text(), file.name);
   } catch (e) {
@@ -256,7 +326,7 @@ export async function openProject(): Promise<void> {
 
 export async function importModel(): Promise<void> {
   const file = await pickFile(".obj,.stl,.glb,.gltf,.rbxm");
-  if (!file) return;
+  if (!file || tooLarge(file)) return;
   const ext = file.name.split(".").pop()?.toLowerCase();
   const base = file.name.replace(/\.[^.]+$/, "");
   try {
@@ -285,12 +355,24 @@ export async function importModel(): Promise<void> {
   }
 }
 
+/** Last file this session saved: re-saving it is routine, no confirmation.
+ *  Saving onto any other existing file (another project, a safeName
+ *  collision) asks first. */
+let lastSavedFile: string | null = null;
+
 export async function saveProject(): Promise<void> {
   const name = safeName(project.name, "project");
+  const fileName = `${name}.facet`;
   try {
-    const where = await deliverFiles([{ name: `${name}.facet`, mime: "application/json", data: app.doc.serialize() }], `${project.name}.facet`);
-    toast(`Saved ${name}.facet to ${where}`);
+    const where = await deliverFiles(
+      [{ name: fileName, mime: "application/json", data: app.doc.serialize() }],
+      fileName,
+      { confirmOverwrite: lastSavedFile !== fileName },
+    );
+    lastSavedFile = fileName;
+    toast(`Saved ${fileName} to ${where}`);
   } catch (e) {
+    if (e instanceof DeliverCancelled) return void toast("Save cancelled — existing file kept");
     toast(`Could not save project: ${e instanceof Error ? e.message : e}`, "error");
   }
 }

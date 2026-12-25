@@ -3,7 +3,7 @@ import { activeClip, commitTime, createClip, deleteKeyAtPlayhead, keySelected, p
 import type { Command } from "@facet/protocol";
 import { app, edgeKeyOf, emit, onChange, onPose, redo, run, runBatch, select, selectedIds, selectedObject, setToastHandler, toast, undo, type Mode, type SculptKind, documentReplaced } from "./state";
 import { createSession, loadStoredSession, SyncClient } from "./sync";
-import { backupCurrentScene, deliverFiles, importModel, listSavedProjects, openProject, openSavedProject, project, readPrevAutosave, restorePrevScene, saveProject, setProjectName, shareProject } from "./files";
+import { backupOrConfirm, DeliverCancelled, deliverFiles, importModel, listSavedProjects, openProject, openSavedProject, project, readPrevAutosave, restorePrevScene, saveProject, setProjectName, shareProject } from "./files";
 import { applyBaseColor, ensurePaintTarget, sculptRadius } from "./tools";
 import { createSliderGesture, type Viewport } from "./viewport";
 import { icon, type IconName } from "./icons";
@@ -73,6 +73,8 @@ function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: bool
   );
 }
 
+type SliderEl = HTMLElement & { setValue: (v: number) => void };
+
 function slider(
   label: string,
   value: number,
@@ -84,25 +86,64 @@ function slider(
   live = false,
   onPreview?: (v: number) => void,
   ariaLabel?: string,
-): HTMLElement {
-  const out = h("output", { text: fmt(value) });
-  const input = h("input", { type: "range", min: String(min), max: String(max), step: String(step), value: String(value), "aria-label": ariaLabel ?? label, "aria-valuetext": fmt(value) });
+  /** Tap the value to type it. Typed bounds may exceed the slider range
+   *  (position 25, scale 8): the thumb clamps, the value does not. */
+  numeric?: { lo: number; hi: number },
+): SliderEl {
+  let current = value;
+  const input = h("input", { type: "range", min: String(min), max: String(max), step: String(step), value: String(Math.min(max, Math.max(min, value))), "aria-label": ariaLabel ?? label, "aria-valuetext": fmt(value) });
   // Document sliders with a preview: `input` only moves the rendered
   // object/material, `change` commits once per gesture (one undo step),
   // exactly like the colour picker. Brush/amount sliders are not document
   // commands: `live` applies immediately so the value tracks the finger.
   const gesture = onPreview ? createSliderGesture(value, onPreview, onInput) : null;
+  const out: HTMLElement = numeric
+    ? h("button", {
+        class: "slider-value",
+        type: "button",
+        text: fmt(value),
+        title: `Type ${ariaLabel ?? label} value`,
+        "aria-label": `Type ${ariaLabel ?? label} value, now ${fmt(value)}`,
+        onclick: async (e: MouseEvent) => {
+          // Inside a <label>: without this, the label forwards the click to
+          // the range input and the thumb jumps to the click position.
+          e.preventDefault();
+          e.stopPropagation();
+          const typed = await promptDialog({ title: `${ariaLabel ?? label} value`, value: String(Math.round(current * 1000) / 1000), maxLength: 16 });
+          if (typed === null) return;
+          const parsed = Number(typed.replace(",", "."));
+          if (!Number.isFinite(parsed)) return void toast(`"${typed}" is not a number`, "error");
+          const v = Math.min(numeric.hi, Math.max(numeric.lo, parsed));
+          current = v;
+          input.value = String(Math.min(max, Math.max(min, v)));
+          out.textContent = fmt(v);
+          input.setAttribute("aria-valuetext", fmt(v));
+          if (gesture) gesture.change(v);
+          else onInput(v);
+        },
+      })
+    : h("output", { text: fmt(value) });
   input.addEventListener("input", () => {
-    out.textContent = fmt(Number(input.value));
-    input.setAttribute("aria-valuetext", fmt(Number(input.value)));
-    if (gesture) gesture.input(Number(input.value));
-    else if (live) onInput(Number(input.value));
+    current = Number(input.value);
+    out.textContent = fmt(current);
+    input.setAttribute("aria-valuetext", fmt(current));
+    if (gesture) gesture.input(current);
+    else if (live) onInput(current);
   });
   input.addEventListener("change", () => {
-    if (gesture) gesture.change(Number(input.value));
-    else onInput(Number(input.value));
+    current = Number(input.value);
+    if (gesture) gesture.change(current);
+    else onInput(current);
   });
-  return h("label", { class: "slider" }, h("span", { text: label }), input, out);
+  const el = h("label", { class: "slider" }, h("span", { text: label }), input, out) as unknown as SliderEl;
+  el.setValue = (v: number) => {
+    current = v;
+    input.value = String(Math.min(max, Math.max(min, v)));
+    out.textContent = fmt(v);
+    input.setAttribute("aria-valuetext", fmt(v));
+    gesture?.setCommitted(v);
+  };
+  return el;
 }
 
 // ------------------------------------------------------------------ toasts and sheets
@@ -135,13 +176,23 @@ function initToasts(): void {
       t.append(action);
     }
     root.append(t);
-    while (root.children.length > 3) root.firstElementChild?.remove();
+    while (root.children.length > 2) root.firstElementChild?.remove();
     timers.set(t, setTimeout(() => t.remove(), ms));
   });
 }
 
 let sheetGateSeq = 0;
-function openSheet(title: string, build: (body: HTMLElement, close: () => void) => void, onClose?: () => void): void {
+const openSheetClosers: (() => void)[] = [];
+
+/** Closes the topmost sheet (Android Back). True when one was open. */
+export function closeTopSheet(): boolean {
+  const close = openSheetClosers[openSheetClosers.length - 1];
+  if (!close) return false;
+  close();
+  return true;
+}
+
+function openSheet(title: string, build: (body: HTMLElement, close: () => void) => void, onClose?: () => void, opts?: { compact?: boolean }): void {
   const root = $("sheet-root");
   // Double-tapping Menu (or any sheet opener) stacked two identical sheets;
   // the dimmed one underneath read as duplicated menu items. One sheet per
@@ -160,7 +211,12 @@ function openSheet(title: string, build: (body: HTMLElement, close: () => void) 
   };
   const gateId = `sheet:${title}:${++sheetGateSeq}`;
   setOverlayOpen(gateId, true);
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
+    const i = openSheetClosers.indexOf(close);
+    if (i >= 0) openSheetClosers.splice(i, 1);
     document.removeEventListener("keydown", onKey);
     backdrop.remove();
     setOverlayOpen(gateId, false);
@@ -168,6 +224,7 @@ function openSheet(title: string, build: (body: HTMLElement, close: () => void) 
     onClose?.();
     previouslyFocused?.focus?.();
   };
+  openSheetClosers.push(close);
   const onKey = (e: KeyboardEvent) => {
     // Only the topmost sheet answers Escape.
     if (e.key === "Escape" && root.lastElementChild === backdrop) close();
@@ -183,7 +240,10 @@ function openSheet(title: string, build: (body: HTMLElement, close: () => void) 
     h("button", { class: "icon-btn", "aria-label": "Close", onclick: close }, icon("close", 20)),
   );
   const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title }, head, body);
-  const backdrop = h("div", { class: "backdrop" }, sheet);
+  // Compact sheets (Transform/Material) leave the viewport visible and
+  // undimmed: their sliders preview on the model, which a full-height
+  // dark sheet used to hide completely.
+  const backdrop = h("div", { class: opts?.compact ? "backdrop compact" : "backdrop" }, sheet);
   backdrop.dataset.sheetTitle = title;
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) close();
@@ -239,10 +299,17 @@ function targetFaces(): number[] | undefined {
   return app.selectedFaces.size > 0 ? [...app.selectedFaces] : undefined;
 }
 
+/** Android Back from a non-Object mode (see back.ts). */
+export function backToObjectMode(): void {
+  if (app.mode !== "object") setMode("object");
+}
+
 function setMode(mode: Mode): void {
   if (app.mode === "animate" && mode !== "animate") pause();
   app.mode = mode;
   app.loopCutTool = false;
+  app.boxSelect = false;
+  app.paint.picking = false;
   app.placeTargetId = null;
   // Paint target is created lazily on the first stroke/Fill/Adjust, so merely
   // opening the Paint tab never changes the model or its material.
@@ -307,6 +374,7 @@ function addSheet(): void {
 function transformSheet(): void {
   const obj = requireObject();
   if (!obj) return;
+  if (obj.locked) return void toast(`"${obj.name}" is locked — unlock it in Menu → Objects`, "error");
   openSheet(`Transform · ${obj.name}`, (body) => {
     const pos = [...obj.position] as [number, number, number];
     const rot = obj.rotation.map((r) => (r * 180) / Math.PI) as [number, number, number];
@@ -323,41 +391,99 @@ function transformSheet(): void {
     const preview = () =>
       viewportRef?.previewTransform(obj.id, [...pos], rot.map((d) => (d * Math.PI) / 180) as [number, number, number], [...scl]);
     const axes = ["X", "Y", "Z"];
-    body.append(h("h3", { text: "Position" }));
+    // Sections in a grid: landscape lays them two-across so the whole
+    // sheet fits a short screen without scrolling (scroll = WebView
+    // ghosting that smeared headings over slider rows in beta-63 review).
+    const grid = h("div", { class: "transform-grid" });
+    body.append(grid);
+    const section = (title: string, note?: string): HTMLElement => {
+      const sec = h("div", { class: "transform-section" }, h("h3", { text: title }));
+      if (note) sec.append(h("p", { class: "muted small", text: note }));
+      grid.append(sec);
+      return sec;
+    };
+    const posSec = section("Position", "Tap a value to type it exactly.");
     axes.forEach((a, i) =>
-      body.append(slider(a, pos[i], -10, 10, 0.01, (v) => ((pos[i] = v), commit()), undefined, false, (v) => ((pos[i] = v), preview()), `Position ${a}`)),
+      posSec.append(slider(a, pos[i], -10, 10, 0.01, (v) => ((pos[i] = v), commit()), undefined, false, (v) => ((pos[i] = v), preview()), `Position ${a}`, { lo: -1000, hi: 1000 })),
     );
-    body.append(h("h3", { text: "Rotation (°)" }));
+    const rotSec = section("Rotation (°)");
     axes.forEach((a, i) =>
-      body.append(slider(a, rot[i], -180, 180, 1, (v) => ((rot[i] = v), commit()), (v) => `${v.toFixed(0)}°`, false, (v) => ((rot[i] = v), preview()), `Rotation ${a} degrees`)),
+      rotSec.append(slider(a, rot[i], -180, 180, 1, (v) => ((rot[i] = v), commit()), (v) => `${v.toFixed(0)}°`, false, (v) => ((rot[i] = v), preview()), `Rotation ${a} degrees`, { lo: -3600, hi: 3600 })),
     );
-    body.append(h("h3", { text: "Scale" }));
-    body.append(
-      slider(
-        "All",
-        scl[0],
+    const scaleSec = section("Scale");
+    // "All" scales proportionally from the proportions the object already
+    // has (it used to flatten X/Y/Z to one value, destroying non-uniform
+    // scale from MCP/import on the first drag). X/Y/Z edit one axis.
+    let baseScl = [...scl] as [number, number, number];
+    const geoMean = (v: [number, number, number]) => Math.cbrt(Math.max(v[0], 1e-6) * Math.max(v[1], 1e-6) * Math.max(v[2], 1e-6));
+    let allBase = geoMean(baseScl);
+    const axisSliders: SliderEl[] = [];
+    const syncScaleSliders = () => {
+      axisSliders.forEach((el, i) => el.setValue(scl[i]));
+      allSlider.setValue(geoMean(scl));
+    };
+    const applyAll = (v: number) => {
+      const factor = v / Math.max(allBase, 1e-6);
+      scl[0] = baseScl[0] * factor;
+      scl[1] = baseScl[1] * factor;
+      scl[2] = baseScl[2] * factor;
+    };
+    const allSlider = slider(
+      "All",
+      allBase,
+      0.05,
+      5,
+      0.01,
+      (v) => {
+        applyAll(v);
+        commit();
+        baseScl = [...scl] as [number, number, number];
+        allBase = geoMean(baseScl);
+        syncScaleSliders();
+      },
+      undefined,
+      false,
+      (v) => {
+        applyAll(v);
+        preview();
+        axisSliders.forEach((el, i) => el.setValue(scl[i]));
+      },
+      "Scale all axes proportionally",
+      { lo: 0.001, hi: 100 },
+    );
+    scaleSec.append(allSlider);
+    axes.forEach((a, i) => {
+      const el = slider(
+        a,
+        scl[i],
         0.05,
         5,
         0.01,
         (v) => {
-          scl[0] = scl[1] = scl[2] = v;
+          scl[i] = v;
           commit();
+          baseScl = [...scl] as [number, number, number];
+          allBase = geoMean(baseScl);
+          syncScaleSliders();
         },
         undefined,
         false,
         (v) => {
-          scl[0] = scl[1] = scl[2] = v;
+          scl[i] = v;
           preview();
+          allSlider.setValue(geoMean(scl)); // All follows during the drag, not only on release
         },
-        "Scale all axes",
-      ),
-    );
-    body.append(
-      h("h3", { text: "Depth layer" }),
-      h("p", { class: "muted", text: "Higher layers draw later (glass/decals above). 0 is normal." }),
+        `Scale ${a}`,
+        { lo: 0.001, hi: 100 },
+      );
+      axisSliders.push(el);
+      scaleSec.append(el);
+    });
+    const depthSec = section("Depth layer", "Higher layers draw later (glass/decals above). 0 is normal.");
+    depthSec.append(
       slider("Layer", obj.renderOrder ?? 0, -10, 10, 1, (v) => run({ type: "object.transform", id: obj.id, renderOrder: Math.round(v) }), (v) => `${Math.round(v)}`, false, undefined, "Depth layer"),
     );
-  }, () => viewportRef?.syncTransforms()); // drop any uncommitted preview
+  }, () => viewportRef?.syncTransforms(), { compact: true }); // drop any uncommitted preview
 }
 
 function materialSheet(): void {
@@ -403,14 +529,25 @@ function materialSheet(): void {
       ["Matte plastic", { metallic: 0, roughness: 0.85, clearcoat: 0, transmission: 0, emissive: [0, 0, 0] }],
       ["Neon", { metallic: 0, roughness: 0.4, clearcoat: 0, transmission: 0, emissive: [mat.baseColor[0], mat.baseColor[1], mat.baseColor[2]] }],
     ];
+    const presetGrid = h("div", { class: "preset-grid" });
+    for (const [label, props] of presets) {
+      const chip = btn(label, () => {
+        if (!run({ type: "material.update", id: mat.id, ...props } as never).ok) return;
+        // Stay open (close-reopen flickered and reset scroll); mark the
+        // active preset and say how to get back.
+        presetGrid.querySelectorAll(".btn.active").forEach((el) => el.classList.remove("active"));
+        chip.classList.add("active");
+        toast(`${label} applied — Undo restores the previous material`, "info", { actionLabel: "Undo", onAction: undo });
+      });
+      presetGrid.append(chip);
+    }
     body.append(
       h("h3", { text: "Presets" }),
-      ...presets.map(([label, props]) =>
-        btn(label, () => { run({ type: "material.update", id: mat.id, ...props } as never); close(); materialSheet(); }),
-      ),
+      h("p", { class: "muted small", text: "Chrome, Gold and Carbon also change the colour. Neon glows in the colour above; choose another preset to turn the glow off. Undo restores everything." }),
+      presetGrid,
     );
     if (mat.textureId) body.append(h("p", { class: "muted", text: "A paint texture is applied. Colour is multiplied with it in other apps." }));
-  }, () => viewportRef?.refreshObjectGeometry(obj.id));
+  }, () => viewportRef?.refreshObjectGeometry(obj.id), { compact: true });
 }
 
 function unwrapSheet(): void {
@@ -716,12 +853,15 @@ function robloxTriangleWarning(onDecimated?: () => void): HTMLElement[] {
 
 function exportSheet(): void {
   if (app.doc.objects.size === 0) return void toast("Nothing to export yet", "error");
+  if ([...app.doc.objects.values()].every((o) => o.visible === false)) {
+    return void toast("Every object is hidden, and hidden objects do not export. Show one in Menu → Objects.", "error");
+  }
   openSheet("Export", (body, close) => {
     let selectedOnly = false;
     let rbxmMode: "meshpart" | "wedges" = "meshpart";
     let studs = 3.5714;
     const only = h("input", { type: "checkbox", disabled: !app.selectedObject, "aria-label": "Selected object only" });
-    only.addEventListener("change", () => (selectedOnly = only.checked));
+    only.addEventListener("change", () => { selectedOnly = only.checked; renderBody(); });
     const modeBtn = h("button", { class: "picker-btn", "aria-haspopup": "dialog", "aria-label": "RBXM mode", text: "MeshParts + OBJ to upload ▾", onclick: async () => {
       const v = await choiceDialog({ title: "RBXM mode", choices: [{ id: "meshpart", label: "MeshParts + OBJ to upload" }, { id: "wedges", label: "Wedge parts (experimental)" }] });
       if (v) { rbxmMode = v as typeof rbxmMode; modeBtn.textContent = (v === "wedges" ? "Wedge parts (experimental)" : "MeshParts + OBJ to upload") + " ▾"; }
@@ -730,30 +870,40 @@ function exportSheet(): void {
     studsInput.addEventListener("change", () => (studs = Math.max(0.01, Number(studsInput.value) || 3.5714)));
 
     const doExport = async (format: ExportFormat) => {
+      if (selectedOnly && app.selectedObject && app.doc.objects.get(app.selectedObject)?.visible === false) {
+        return void toast("The selected object is hidden, and hidden objects do not export. Show it in Menu → Objects.", "error");
+      }
       const ids = selectedOnly && app.selectedObject ? [app.selectedObject] : undefined;
       try {
         const files = exportScene(format, app.doc.toExportObjects(ids), {
           baseName: safeName(project.name, "facet-scene"),
           rbxm: { mode: rbxmMode, studsPerUnit: studs, modelName: project.name },
         });
-        const where = await deliverFiles(files, `${project.name} (${format})`);
+        const where = await deliverFiles(files, `${project.name} (${format})`, { confirmOverwrite: true });
         close();
         toast(files.length > 1 ? `Exported ${files.length} files to ${where}` : `Exported ${files[0].name} to ${where}`);
       } catch (e) {
+        if (e instanceof DeliverCancelled) return void toast("Export cancelled — existing files kept");
         toast(e instanceof Error ? e.message : String(e), "error");
       }
     };
 
     const renderBody = () => {
-      const totalTris = [...app.doc.objects.values()].reduce((n, o) => n + triangleCount(o.mesh.faces), 0);
+      const objs = (selectedOnly && app.selectedObject
+        ? [app.doc.objects.get(app.selectedObject)].filter((o): o is NonNullable<typeof o> => !!o)
+        : [...app.doc.objects.values()]).filter((o) => o.visible !== false);
+      const hiddenCount = [...app.doc.objects.values()].filter((o) => o.visible === false).length;
+      const totalTris = objs.reduce((n, o) => n + triangleCount(o.mesh.faces), 0);
       body.replaceChildren(
-        h("p", { class: "muted", text: `${app.doc.objects.size} object${app.doc.objects.size === 1 ? "" : "s"} · ${totalTris.toLocaleString()} triangles` }),
+        h("p", { class: "muted", text: `${objs.length} object${objs.length === 1 ? "" : "s"} · ${totalTris.toLocaleString()} triangles${selectedOnly ? " (selected only)" : ""}${hiddenCount ? ` · ${hiddenCount} hidden (not exported)` : ""}` }),
         h("label", { class: "row" }, h("span", { text: app.selectedObject ? "Selected object only" : "Selected object only (no object selected)" }), only),
+        h("p", { class: "muted small", text: "OBJ: universal mesh, colours included · GLB: one glTF file with textures inside (best for most apps) · glTF: separate files · STL: 3D printing, no colour." }),
         h("div", { class: "grid" }, ...(["obj", "glb", "gltf", "stl"] as const).map((f) => btn(f === "gltf" ? "glTF" : f.toUpperCase(), () => void doExport(f)))),
         h("h3", { text: "Roblox (.rbxm)" }),
         h("p", { class: "muted", text: "MeshPart mode: upload each OBJ in Studio, then set each MeshPart MeshId to its asset id (boxes show until then; steps in README-roblox.txt). Wedges mode is visible immediately." }),
         h("label", { class: "row" }, h("span", { text: "Mode" }), modeBtn),
-        h("label", { class: "row" }, h("span", { text: "Studs per metre" }), studsInput),
+        h("details", {}, h("summary", { text: "Advanced" }),
+          h("label", { class: "row" }, h("span", { text: "Studs per metre (leave as is for correct Roblox size)" }), studsInput)),
         ...robloxTriangleWarning(renderBody),
         btn("Export .rbxm", () => void doExport("rbxm")),
       );
@@ -775,7 +925,14 @@ function syncSheet(): void {
       })();
       const url = h("input", { type: "url", "aria-label": "Server URL", placeholder: "https://facet-mcp.your-name.workers.dev", value: saved, autocapitalize: "off", spellcheck: false });
       body.append(
-        h("p", { class: "muted", text: "Start a shared session on your own Facet MCP server (Cloudflare Worker). An AI client connected to it can see and edit this scene live." }),
+        h("p", { class: "muted", text: "Start a shared session on your own Facet MCP server (Cloudflare Worker). An AI client connected to it can see and edit this scene live. Facet has no central server, so this one is yours and free." }),
+        h("a", {
+          class: "btn",
+          href: "https://github.com/loduf645/Facet/blob/main/docs/SELF-HOST.md",
+          target: "_blank",
+          rel: "noopener",
+          text: "No server yet? Create one free (needs a computer, ~5 min)",
+        }),
         h("label", { class: "col" }, h("span", { text: "Server URL" }), url),
         btn("Start session", async (ev) => {
           const b = ev?.currentTarget as HTMLButtonElement | undefined;
@@ -846,7 +1003,7 @@ function syncSheet(): void {
         "End session",
         async () => {
           if (!(await confirmDialog({ title: "End session", body: "Connected AI clients lose access.", confirmLabel: "End session", danger: true }))) return;
-          await sync.end();
+          if (!(await sync.end())) return; // still live on the server: stay here, toast already explained
           app.sync = null;
           close();
           emit();
@@ -867,9 +1024,116 @@ function openProjectSheet(): void {
       list.replaceChildren(
         ...(saved.length === 0
           ? [h("p", { class: "muted", text: "No saved projects yet. Save project writes straight to Documents/Facet." })]
-          : saved.map((f) => btn(f.name, () => { close(); void openSavedProject(f.name, f.directory); }))),
+          : saved.map((f) => {
+              const when = f.mtime ? new Date(f.mtime).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "";
+              const dup = saved.filter((x) => x.name === f.name).length > 1;
+              const label = [f.name, when, dup ? String(f.directory) : ""].filter(Boolean).join(" · ");
+              return btn(label, () => { close(); void openSavedProject(f.name, f.directory); });
+            })),
       );
     });
+  });
+}
+
+
+function objectsSheet(): void {
+  openSheet("Objects", (body, close) => {
+    const render = () => {
+      const objs = [...app.doc.objects.values()];
+      if (objs.length === 0) {
+        body.replaceChildren(h("p", { class: "muted", text: "No objects yet. Tap ＋ to add a shape." }));
+        return;
+      }
+      const rows = objs.map((o) => {
+        const isPrimary = app.selectedObject === o.id;
+        const inMulti = app.multiSelected.has(o.id);
+        const badges = [
+          o.visible === false ? "hidden" : "",
+          o.locked ? "locked" : "",
+          o.mirrorOf ? "live mirror" : "",
+        ].filter(Boolean).join(" · ");
+        const iconBtn = (glyph: string | SVGSVGElement, label: string, fn: () => void, active = false) => {
+          const el = h("button", {
+            class: `icon-btn object-action${active ? " active" : ""}`,
+            type: "button",
+            ...(typeof glyph === "string" ? { text: glyph } : {}),
+            title: label,
+            "aria-label": label,
+            "aria-pressed": String(active),
+            onclick: fn,
+          });
+          if (typeof glyph !== "string") el.append(glyph);
+          return el;
+        };
+        return h(
+          "div",
+          { class: `object-row${isPrimary || inMulti ? " selected" : ""}${o.visible === false ? " is-hidden" : ""}` },
+          h(
+            "button",
+            {
+              class: "object-main",
+              type: "button",
+              "aria-label": `Select ${o.name}`,
+              onclick: () => {
+                select(o.id);
+                close();
+              },
+            },
+            h("span", { class: "object-name", text: o.name }),
+            h("span", { class: "muted small", text: `${triangleCount(o.mesh.faces).toLocaleString()} tris${badges ? ` · ${badges}` : ""}` }),
+          ),
+          iconBtn(inMulti || isPrimary ? "✓" : "＋", `${inMulti || isPrimary ? "Remove" : "Add"} ${o.name} ${inMulti || isPrimary ? "from" : "to"} multi-selection`, () => {
+            if (isPrimary) {
+              const [next, ...rest] = [...app.multiSelected];
+              app.selectedObject = next ?? null;
+              app.multiSelected = new Set(rest);
+            } else if (inMulti) app.multiSelected.delete(o.id);
+            else if (!app.selectedObject) {
+              select(o.id);
+            } else {
+              app.multiSelected.add(o.id);
+              app.multiSelectMode = true;
+            }
+            emit();
+            render();
+          }, isPrimary || inMulti),
+          iconBtn(icon(o.visible === false ? "eye-off" : "eye", 20), `${o.visible === false ? "Show" : "Hide"} ${o.name}`, () => {
+            const show = o.visible === false; // capture first: the command mutates o in place
+            if (run({ type: "object.setVisible", id: o.id, visible: show }).ok) {
+              toast(show ? `"${o.name}" shown` : `"${o.name}" hidden — it will not export`, "info", { actionLabel: "Undo", onAction: undo });
+            }
+            render();
+          }, o.visible === false),
+          iconBtn(icon(o.locked ? "lock" : "unlock", 20), `${o.locked ? "Unlock" : "Lock"} ${o.name}`, () => {
+            const lock = !o.locked;
+            if (run({ type: "object.setLocked", id: o.id, locked: lock }).ok) {
+              toast(lock ? `"${o.name}" locked — editing is blocked until unlocked` : `"${o.name}" unlocked`, "info", { actionLabel: "Undo", onAction: undo });
+            }
+            render();
+          }, !!o.locked),
+          iconBtn(icon("rename", 20), `Rename ${o.name}`, async () => {
+            const name = await promptDialog({ title: "Object name", value: o.name, maxLength: 120 });
+            if (name?.trim()) run({ type: "object.rename", id: o.id, name: name.trim().slice(0, 120) });
+            render();
+          }),
+          iconBtn(icon("trash", 20), `Delete ${o.name}`, async () => {
+            if (o.locked) return void toast(`"${o.name}" is locked — unlock it before deleting`, "error");
+            if (!(await confirmDialog({ title: "Delete object", body: `Delete "${o.name}"? Undo can restore it.`, confirmLabel: "Delete", danger: true }))) return;
+            if (run({ type: "object.delete", id: o.id }).ok) {
+              if (app.selectedObject === o.id) select(null);
+              app.multiSelected.delete(o.id);
+              toast(`Deleted "${o.name}"`, "info", { actionLabel: "Undo", onAction: undo });
+            }
+            render();
+          }),
+        );
+      });
+      body.replaceChildren(
+        h("p", { class: "muted small", text: "Tap a name to select it. Tick two objects to combine them with Boolean. Hidden objects do not export. Locked objects cannot be edited until unlocked." }),
+        ...rows,
+      );
+    };
+    render();
   });
 }
 
@@ -881,7 +1145,7 @@ function menuSheet(): void {
         { class: "list menu-grid" },
         item("New project", async () => {
           if (app.doc.objects.size > 0 && !(await confirmDialog({ title: "New project", body: "Start over with an empty scene? The current scene is kept as a backup (Menu → Restore previous scene).", confirmLabel: "Start new", danger: true }))) return;
-          await backupCurrentScene();
+          if (!(await backupOrConfirm())) return;
           app.doc.clear();
           setProjectName("Untitled");
           select(null);
@@ -892,6 +1156,7 @@ function menuSheet(): void {
         item("Share project…", shareProject, "↗"),
         item("Import model…", importModel, "⬇"),
         item("Export…", exportSheet, "↗"),
+        item("Objects…", objectsSheet, "▭"),
         item("AI agent (MCP)…", syncSheet, "✦"),
         item("Guide", () => startGuide(), "✦"),
         item("Rename project", async () => {
@@ -1121,9 +1386,21 @@ function renderStrip(vp: Viewport): void {
   if (app.mode === "object") {
     const dock: DockItem[] = [
       { label: "Move", icon: "move", active: app.moveTool, disabled: need, onTap: () => ((app.moveTool = !app.moveTool), emit()) },
+      { label: app.moveAxis === "free" ? "Axis: free" : `Axis: ${app.moveAxis.toUpperCase()}`, icon: "move", active: app.moveAxis !== "free", disabled: need || !app.moveTool, onTap: () => {
+        const order = ["free", "x", "y", "z"] as const;
+        app.moveAxis = order[(order.indexOf(app.moveAxis) + 1) % order.length];
+        toast(app.moveAxis === "free" ? "Move axis: free" : `Move axis locked to ${app.moveAxis.toUpperCase()}`);
+        emit();
+      } },
+      { label: "Snap 0.25", icon: "frame", active: app.snap.on, disabled: need || !app.moveTool, onTap: () => {
+        app.snap.on = !app.snap.on;
+        toast(app.snap.on ? "Grid snap on (0.25 m)" : "Grid snap off");
+        emit();
+      } },
       { label: "Transform", icon: "transform", disabled: need, onTap: transformSheet },
       { label: "Material", icon: "material", disabled: need, onTap: materialSheet },
       { label: "Frame", icon: "frame", onTap: () => vp.frame() },
+      { label: "Objects", icon: "object", disabled: app.doc.objects.size === 0, onTap: objectsSheet },
       ...(selectedIds().length === 2 ? [{ label: "Boolean", icon: "boolean", onTap: booleanSheet } satisfies DockItem] : []),
       ...(selectedIds().length >= 2 ? [{ label: `Group (${selectedIds().length})`, icon: "group", onTap: async () => {
         const name = await promptDialog({ title: "Group name", value: "Group", maxLength: 120 });
@@ -1150,6 +1427,9 @@ function renderStrip(vp: Viewport): void {
     const overflow: DockItem[] = [
       { label: app.multiSelectMode ? "Select multiple: ON" : "Select multiple", icon: "select-multi", group: "Selection", active: app.multiSelectMode, onTap: () => { app.multiSelectMode = !app.multiSelectMode; if (!app.multiSelectMode) app.multiSelected = new Set(); emit(); } },
       { label: "Groups…", icon: "group", group: "Selection", onTap: groupsSheet },
+      { label: selectedIds().length === 2 ? "Boolean" : "Boolean (pick 2 objects)", icon: "boolean", group: "Selection", disabled: selectedIds().length !== 2, onTap: booleanSheet },
+      { label: obj?.visible === false ? "Show object" : "Hide object", icon: "object", group: "Object", disabled: need, onTap: () => obj && run({ type: "object.setVisible", id: obj.id, visible: obj.visible === false }) },
+      { label: obj?.locked ? "Unlock object" : "Lock object", icon: "object", group: "Object", disabled: need, active: !!obj?.locked, onTap: () => obj && run({ type: "object.setLocked", id: obj.id, locked: !obj.locked }) },
       { label: selectedIds().length > 1 ? `Duplicate (${selectedIds().length})` : "Duplicate", icon: "duplicate", group: "Object", disabled: need, onTap: duplicateSelected },
       { label: "Mirror…", icon: "mirror", group: "Object", disabled: need, onTap: mirrorSheet },
       { label: "Array…", icon: "array", group: "Object", disabled: need, onTap: arraySheet },
@@ -1197,7 +1477,7 @@ function renderStrip(vp: Viewport): void {
     );
     strip.scrollLeft = scrollLeft;
     return;
-  } else if (app.mode === "animate") {
+  } else if (app.mode === "animate" && app.doc.objects.size > 0) {
     renderTimeline(strip);
     strip.scrollLeft = scrollLeft;
     return;
@@ -1213,8 +1493,40 @@ function renderStrip(vp: Viewport): void {
     items.push(
       btn("Faces", () => ((app.selectKind = "face"), emit()), { active: app.selectKind === "face" }),
       btn("Edges", () => ((app.selectKind = "edge"), emit()), { active: app.selectKind === "edge" }),
+      btn("Points", () => ((app.selectKind = "vertex"), emit()), { active: app.selectKind === "vertex" }),
+      btn("Box select", () => {
+        app.boxSelect = !app.boxSelect;
+        if (app.boxSelect) toast("Drag a box around what you want to select");
+        emit();
+      }, { active: app.boxSelect }),
     );
-    if (app.selectKind === "edge") {
+    if (app.selectKind === "vertex") {
+      const m = app.selectedVertices.size;
+      const axisBtn = (axis: typeof app.vertexAxis, label: string) =>
+        btn(label, () => ((app.vertexAxis = axis), emit()), { active: app.vertexAxis === axis });
+      items.push(
+        h("span", { class: "muted", text: m ? `${m} point${m === 1 ? "" : "s"}` : "Tap points" }),
+        axisBtn("free", "Free"),
+        axisBtn("x", "X"),
+        axisBtn("y", "Y"),
+        axisBtn("z", "Z"),
+        btn("Soft drag", () => ((app.proportional.on = !app.proportional.on), emit()), { active: app.proportional.on }),
+      );
+      if (app.proportional.on) {
+        items.push(
+          h("div", { class: "strip-slider" }, slider("Reach", app.proportional.radius, 0.05, 1, 0.01, (v) => (app.proportional.radius = v), (v) => `${Math.round(v * 100)}%`, true, undefined, "Soft drag reach")),
+        );
+      }
+      items.push(
+        btn("Weld close points", weldSheet, { disabled: need }),
+        btn("Select all", () => {
+          if (!obj) return;
+          app.selectedVertices = new Set(obj.mesh.positions.map((_, i) => i));
+          emit();
+        }, { icon: "▣", disabled: need }),
+        btn("Clear", () => ((app.selectedVertices = new Set()), emit()), { icon: "☐", disabled: m === 0 }),
+      );
+    } else if (app.selectKind === "edge") {
       const m = app.selectedEdges.size;
       items.push(
         btn("Bevel edges", () => {
@@ -1269,14 +1581,20 @@ function renderStrip(vp: Viewport): void {
     const swatch = h("button", { class: "swatch-btn", "aria-label": "Brush colour", onclick: () => openSheet("Brush colour", (body) => body.append(colorPicker(app.paint.color, (rgb) => { app.paint.color = rgb; swatch.style.background = rgbToHex(rgb); }))) });
     swatch.style.background = rgbToHex(app.paint.color);
     items.push(swatch,
-      btn(app.paint.erase ? "Erasing" : "Painting", () => ((app.paint.erase = !app.paint.erase), emit()), { icon: app.paint.erase ? "⌫" : "🖌", active: app.paint.erase }),
+      btn("Paint", () => ((app.paint.erase = false), (app.paint.picking = false), emit()), { icon: "🖌", active: !app.paint.erase && !app.paint.picking }),
+      btn("Erase", () => ((app.paint.erase = true), (app.paint.picking = false), emit()), { icon: "⌫", active: app.paint.erase }),
+      btn("Pick colour", () => {
+        app.paint.picking = !app.paint.picking;
+        if (app.paint.picking) toast("Tap the model to pick its colour");
+        emit();
+      }, { active: app.paint.picking }),
       btn("Fill layer", () => {
         const t = ensurePaintTarget();
         if (t && run({ type: "texture.fill", textureId: t.textureId, layerId: t.layerId, color: [...app.paint.color, 255] }).ok) {
           toast("Layer filled", "info", { actionLabel: "Undo", onAction: undo });
         }
       }, { icon: "▩", disabled: need }),
-      btn("Unwrap", unwrapSheet, { icon: "▦", disabled: need }),
+      btn("Unwrap UVs", unwrapSheet, { icon: "▦", disabled: need }),
       btn("Adjust", adjustSheet, { icon: "◐", disabled: need }),
       btn("Layers", layersSheet, { icon: "▤", disabled: need }),
       h("div", { class: "strip-slider" }, slider("Size", app.paint.size, 2, 200, 1, (v) => (app.paint.size = v), (v) => `${v.toFixed(0)}px`, true, undefined, "Paint brush size")),
@@ -1346,7 +1664,7 @@ function renderTimeline(strip: HTMLElement): void {
       btn("Pos", () => keySelected(["position"]), { icon: "✥", disabled: !obj }),
       btn("Rot", () => keySelected(["rotation"]), { icon: "⟳", disabled: !obj }),
       btn("Scale", () => keySelected(["scale"]), { icon: "⤢", disabled: !obj }),
-      btn("Delete", deleteKeyAtPlayhead, { icon: "◇", disabled: !hasKeyHere, danger: true }),
+      btn("Delete key", deleteKeyAtPlayhead, { icon: "◇", disabled: !hasKeyHere, danger: true }),
     ),
   );
 }
@@ -1501,7 +1819,7 @@ export function initUi(vp: Viewport): void {
     const tabsSig = signature([app.mode]);
     const stripSig = signature([
       app.mode, app.selectedObject, app.doc.objects.size, app.doc.version,
-      app.selectedFaces.size, app.selectKind, app.selectedEdges.size, app.moveTool, app.loopCutTool, app.amount,
+      app.selectedFaces.size, app.selectKind, app.selectedEdges.size, app.selectedVertices.size, app.vertexAxis, app.proportional.on, app.moveTool, app.moveAxis, app.snap.on, app.loopCutTool, app.boxSelect, app.amount,
       app.multiSelectMode, [...app.multiSelected].join(","), app.doc.groups.size,
       app.sculpt, app.paint, app.anim.playing, app.anim.autoKey, app.anim.clipId,
       Math.round(app.anim.time * 1000), clip?.name, clip?.duration, clip?.fps,
@@ -1510,7 +1828,7 @@ export function initUi(vp: Viewport): void {
     if (shouldRebuild(lastTopSig, topSig)) { lastTopSig = topSig; renderTop(); }
     if (shouldRebuild(lastTabsSig, tabsSig)) { lastTabsSig = tabsSig; renderTabs(); }
     if (shouldRebuild(lastStripSig, stripSig)) { lastStripSig = stripSig; renderStrip(vp); }
-    const nextHint = hintText(app.mode, !!selectedObject(), app.doc.objects.size > 0, selectedObject()?.name, app.moveTool, app.loopCutTool, app.selectKind, app.multiSelectMode, !!app.placeTargetId);
+    const nextHint = hintText(app.mode, !!selectedObject(), app.doc.objects.size > 0, selectedObject()?.name, app.moveTool, app.loopCutTool, app.selectKind, app.multiSelectMode, !!app.placeTargetId, app.paint.picking, app.boxSelect);
     if (hint.textContent !== nextHint) hint.textContent = nextHint;
     hint.classList.toggle("hidden", false);
     if (region && focusKey && document.activeElement === document.body) {

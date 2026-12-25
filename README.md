@@ -1,9 +1,41 @@
 # Facet
 
-Aplikasi modeling 3D untuk Android (ala Blender, versi ringan): mesh engine, texture engine, sculpt, animasi keyframe, impor/ekspor banyak format, dan **server MCP** supaya AI agent bisa ikut membangun model yang sama secara langsung.
+**Aplikasi modeling 3D gratis untuk Android** — buat model, sculpt,
+cat permukaannya, animasikan, lalu ekspor ke Roblox, glTF, OBJ, STL,
+dan format lain. Tanpa akun, tanpa iklan, tanpa fitur berbayar.
+Opsional: hubungkan AI agent-mu lewat MCP dan bangun model yang sama
+bersama-sama secara langsung.
 
-- Stack: TypeScript, Three.js, Capacitor 9 (Android), Cloudflare Workers + Durable Objects.
-- Dokumen: [`docs/PRD.md`](docs/PRD.md) (lengkap) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MCP.md`](docs/MCP.md) · [`docs/SELF-HOST.md`](docs/SELF-HOST.md) (tutorial server MCP gratis) · [`docs/RELEASE.md`](docs/RELEASE.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/DEV-GUIDE.md`](docs/DEV-GUIDE.md)
+## Unduh
+
+**[Unduh APK terbaru dari GitHub Releases](https://github.com/loduf645/Facet/releases/latest)**
+— Android 8.0 ke atas, sekitar 1,3 MB. Pasang, ikuti guide Facy
+di dalam aplikasi, dan mulai membuat. Karyamu tersimpan di
+`Documents/Facet` di HP-mu sendiri; Facet bekerja penuh offline.
+
+Yang bisa kamu lakukan:
+
+- **Modeling** — tambah bentuk, edit face/edge/titik, box select,
+  extrude, bevel, loop cut, Boolean, mirror, array, decimate, repair.
+- **Sculpt & paint** — kuas sculpt (smooth/inflate/flatten/pinch),
+  cat berlapis yang menyeberang tepi dengan mulus, pipet warna,
+  material preset (Chrome, Gold, Glass, Neon, dan lain-lain).
+- **Animasi** — keyframe posisi/rotasi/skala dengan timeline.
+- **Ekspor** — `.rbxm` + OBJ vertex-colour untuk Roblox Studio,
+  glTF/GLB, OBJ, STL; impor format yang sama.
+- **AI agent (opsional)** — 82 tool MCP; servernya kamu rakit sendiri
+  gratis di Cloudflare (lihat di bawah), tidak ada server pusat dan
+  tidak ada data yang dikirim ke kami. Lihat
+  [`docs/PRIVACY.md`](docs/PRIVACY.md).
+
+Facet open-source (lisensi MIT). Kode, dokumen teknis, dan panduan
+kontribusi ada di bawah untuk yang ingin ikut membangun.
+
+Dokumen teknis: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ·
+[`docs/MCP.md`](docs/MCP.md) · [`docs/SELF-HOST.md`](docs/SELF-HOST.md)
+(tutorial server MCP gratis) · [`docs/RELEASE.md`](docs/RELEASE.md) ·
+[`docs/DEV-GUIDE.md`](docs/DEV-GUIDE.md) ·
+[`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ## Struktur
 
@@ -46,10 +78,10 @@ pnpm --filter @facet/mobile android:open   # buka di Android Studio
 | Workflow | Fungsi |
 |---|---|
 | `ci.yml` | typecheck + test + build web di setiap push/PR |
-| `android-release.yml` | build AAB/APK bertanda tangan, opsional upload ke Play (track internal) |
+| `android-release.yml` | build APK bertanda tangan dan terbitkan ke GitHub Release (distribusi hanya APK, tanpa Play Store) |
 | `deploy-mcp.yml` | deploy Worker ke Cloudflare |
 
-Secret yang dibutuhkan dan langkah rilis Play Store ada di [`docs/RELEASE.md`](docs/RELEASE.md).
+Secret yang dibutuhkan dan langkah rilis ada di [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ## Pakai tanpa MCP
 
@@ -75,9 +107,10 @@ akun Cloudflare-mu sendiri; setelah itu ia bekerja sendiri tanpa dirawat.
 
 ## Status
 
-Rilis stabil 1.1.1 (lihat `CHANGELOG.md`). Terverifikasi live di
+Rilis stabil 1.2.0 (lihat `CHANGELOG.md`). Terverifikasi live di
 perangkat asli:
-80 tool MCP (Boolean, edge bevel, grup, layer texture + impor gambar),
-guide onboarding, save/open/export langsung ke `Documents/Facet`,
-ekspor Roblox sekali-import (OBJ vertex colour + skala stud), `.rbxm`
-di Roblox Studio. Unit test 556 hijau.
+82 tool MCP (Boolean, edge bevel, grup, layer texture + impor gambar,
+sembunyi/kunci objek), guide onboarding, daftar objek, edit titik,
+box select, pipet warna, save/open/export langsung ke
+`Documents/Facet`, ekspor Roblox sekali-import (OBJ vertex colour +
+skala stud), `.rbxm` di Roblox Studio. 595 unit test hijau.

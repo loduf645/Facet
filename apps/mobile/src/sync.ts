@@ -1,5 +1,6 @@
 import { PROTOCOL_VERSION, type CreateSessionResponse, type Operation, type ServerMessage } from "@facet/protocol";
-import { app, emit, onDragEnd, toast, validateSelection } from "./state";
+import { app, emit, onDragEnd, resetTransientState, select, toast, validateSelection } from "./state";
+import { backupCurrentScene } from "./files";
 import { choiceDialog } from "./dialog";
 
 const STORAGE_KEY = "facet.session.v1";
@@ -83,6 +84,14 @@ export class SyncClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private downloading: Promise<void> | null = null;
+  /** A download requested while one was in flight: run once more after it,
+   *  instead of coalescing the newer revision away. */
+  private downloadQueued = false;
+  private downloadBackupQueued = false;
+  /** User dismissed the scene-choice dialog: sync pauses (nothing uploads
+   *  or downloads) until they choose. Dismissing must never mean "keep mine". */
+  private choicePaused = false;
+  private askingChoice = false;
   /** Remote change arrived mid-gesture: re-download once the gesture ends . */
   private deferredDownload = false;
   /** Edits made while offline: never silently dropped or overwritten on reconnect. */
@@ -116,15 +125,23 @@ export class SyncClient {
     this.setStatus("offline");
   }
 
-  /** Ends the session on the server and forgets it on this device. */
-  async end(): Promise<void> {
-    this.stop();
+  /**
+   * Ends the session on the server and forgets it on this device.
+   * Returns false when the server did not confirm: the stored session (and
+   * the agent token the user believes revoked) must not be forgotten while
+   * it may still be live. 404 means it is already gone: that is success.
+   */
+  async end(): Promise<boolean> {
     try {
-      await fetch(`${this.session.baseUrl}/api/sessions/${this.session.sessionId}`, { method: "DELETE", headers: this.auth() });
-    } catch {
-      /* the server expires idle sessions anyway */
+      const res = await fetchTimeout(`${this.session.baseUrl}/api/sessions/${this.session.sessionId}`, { method: "DELETE", headers: this.auth() });
+      if (!res.ok && res.status !== 404) throw new Error(`Server returned ${res.status}`);
+    } catch (e) {
+      toast(`Could not end the session (${e instanceof Error ? e.message : e}). It is still active — try again when the connection is back.`, "error");
+      return false;
     }
+    this.stop();
     storeSession(null);
+    return true;
   }
 
   async rotateAgentToken(): Promise<string> {
@@ -155,6 +172,13 @@ export class SyncClient {
     };
     ws.onclose = (e) => {
       if (this.pingTimer) clearInterval(this.pingTimer);
+      // Ops sent but never acked may not have reached the server. Mark
+      // local edits dirty so reconnect offers the scene choice instead of
+      // silently diverging and later downloading over them (audit 1.2.0).
+      if (this.pending.size > 0) {
+        this.pending.clear();
+        this.localDirty = true;
+      }
       const wasOnline = this.status === "online";
       this.setStatus(e.code === 4002 ? "version-mismatch" : "offline");
       if (wasOnline && !this.stopped && e.code !== 4001 && !(e.code === 1000 && e.reason === "session ended")) {
@@ -196,21 +220,11 @@ export class SyncClient {
         // Edits made offline must never be silently overwritten by the server
         // scene (or silently diverge from it): let the user choose.
         if (this.localDirty) {
-          this.localDirty = false;
           this.offlineToastShown = false;
           this.knownRev = msg.rev;
-          if (msg.hasDocument && msg.rev > 0) {
-            const useSession = await choiceDialog({
-              title: "You edited while offline",
-              body: "Keep your offline edits, or use the session scene? The other version is replaced.",
-              choices: [
-                { id: "mine", label: "Keep mine" },
-                { id: "session", label: "Use session scene" },
-              ],
-            });
-            if (useSession === "session") await this.download();
-            else await this.uploadDocument(msg.rev);
-          } else {
+          if (msg.hasDocument && msg.rev > 0) await this.askSceneChoice(msg.rev, true);
+          else {
+            this.localDirty = false;
             await this.uploadDocument(msg.rev);
           }
           return;
@@ -223,23 +237,22 @@ export class SyncClient {
         }
         this.knownRev = msg.rev;
         if (msg.hasDocument && msg.rev > 0) {
-          const useSession = !localHasContent || (await choiceDialog({ title: "Session scene", body: "This session already has a scene.", choices: [{ id: "mine", label: "Keep mine" }, { id: "session", label: "Use session scene", kind: "primary" }] })) === "session";
-          if (useSession) {
-            await this.download();
-          } else {
-            // Keep mine means overwrite the session scene as it stands now:
-            // base the upload on the server's current rev. Basing it on
-            // prevRev (0 on first connect) always 409s and the 409 handler
-            // then downloads the session scene over the local one -- the
-            // exact opposite of the choice the user just made.
-            await this.uploadDocument(msg.rev);
-          }
+          if (!localHasContent) await this.download();
+          // Keep mine (inside askSceneChoice) bases the upload on the
+          // server's current rev: basing it on prevRev (0 on first connect)
+          // always 409s and the 409 handler would then download the session
+          // scene over the local one -- the exact opposite of the choice.
+          else await this.askSceneChoice(msg.rev, false);
         } else if (localHasContent) {
           await this.uploadDocument(msg.rev);
         }
         return;
       }
       case "applied": {
+        if (this.choicePaused) {
+          this.deferredDownload = true;
+          return;
+        }
         if (msg.id && this.pending.delete(msg.id)) {
           this.knownRev = msg.rev;
           return;
@@ -261,6 +274,10 @@ export class SyncClient {
         return;
       }
       case "reload":
+        if (this.choicePaused) {
+          this.deferredDownload = true;
+          return;
+        }
         if (app.activeDrag) {
           this.deferredDownload = true;
           return;
@@ -295,6 +312,12 @@ export class SyncClient {
   }
 
   sendOp(op: Operation): void {
+    if (this.choicePaused) {
+      // Paused on the scene choice: keep edits local, send nothing that
+      // could overwrite the session scene before the user decides.
+      this.localDirty = true;
+      return;
+    }
     if (this.ws?.readyState !== WebSocket.OPEN || this.status !== "online") {
       this.localDirty = true;
       if (!this.offlineToastShown) {
@@ -309,6 +332,12 @@ export class SyncClient {
   }
 
   async uploadDocument(expectedRev: number = this.knownRev): Promise<void> {
+    if (this.choicePaused) {
+      // Paused on the scene choice: a whole-document change (Open/New)
+      // must not overwrite the session scene before the user decides.
+      this.localDirty = true;
+      return;
+    }
     if (this.status !== "online") {
       this.localDirty = true; // whole-document change while offline: resolve on reconnect
       return;
@@ -320,8 +349,8 @@ export class SyncClient {
         body: app.doc.serialize(),
       }, 30_000);
       if (res.status === 409) {
-        toast("Session scene changed on the server; loaded the newer version", "error");
-        await this.download();
+        toast("Session scene changed on the server; loading the newer version (your scene is backed up first)", "error");
+        await this.download({ backup: true });
         return;
       }
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
@@ -329,31 +358,129 @@ export class SyncClient {
       app.doc.resetHistory(); // DO clears its undo stack on PUT; keep parity 
       this.pending.clear();
     } catch (e) {
-      toast(`Upload failed: ${e instanceof Error ? e.message : e}`, "error");
+      // A failed upload diverges phone and session: mark it dirty so the
+      // reconnect choice appears instead of a later download silently
+      // replacing the scene that never made it to the server.
+      this.localDirty = true;
+      toast(`Upload failed: ${e instanceof Error ? e.message : e}. Your scene stays on this phone; you will be asked before anything replaces it.`, "error");
     }
   }
 
-  private download(): Promise<void> {
-    this.downloading ??= (async () => {
+  /**
+   * The keep-mine / use-session choice. Dismissing the dialog (tap outside,
+   * Escape) pauses sync and asks again from the toast: it must never fall
+   * through to uploading the local scene over the session's.
+   */
+  private async askSceneChoice(rev: number, offline: boolean): Promise<void> {
+    if (this.askingChoice) return;
+    this.askingChoice = true;
+    try {
+      const choice = await choiceDialog({
+        title: offline ? "You edited while offline" : "Session scene",
+        body: offline
+          ? "Keep your offline edits, or use the session scene? The other version is replaced (the replaced scene is backed up first)."
+          : "This session already has a scene. Keep yours, or use the session scene? The replaced scene is backed up first.",
+        choices: [
+          { id: "mine", label: "Keep mine" },
+          { id: "session", label: "Use session scene", kind: "primary" },
+        ],
+      });
+      if (choice === null) {
+        this.choicePaused = true;
+        this.localDirty = true;
+        toast("Sync paused — nothing was overwritten. Choose which scene to keep when you are ready.", "error", {
+          actionLabel: "Choose now",
+          durationMs: 10_000,
+          onAction: () => void this.askSceneChoice(rev, offline),
+        });
+        return;
+      }
+      this.choicePaused = false;
+      this.localDirty = false;
+      this.deferredDownload = false;
+      if (choice === "session") await this.download({ backup: true });
+      else await this.uploadDocument(rev);
+    } finally {
+      this.askingChoice = false;
+    }
+  }
+
+  private download(opts?: { backup?: boolean }): Promise<void> {
+    if (this.choicePaused) {
+      this.deferredDownload = true;
+      return Promise.resolve();
+    }
+    if (this.downloading) {
+      // Coalescing used to swallow the newer revision entirely: queue one
+      // more pass so the phone cannot sit on a stale scene believing it synced.
+      this.downloadQueued = true;
+      if (opts?.backup) this.downloadBackupQueued = true;
+      return this.downloading;
+    }
+    this.downloading = (async () => {
       try {
-        const res = await fetchTimeout(this.session.documentUrl, { headers: this.auth() }, 30_000);
-        if (res.status === 404) return;
-        if (!res.ok) throw new Error(`Server returned ${res.status}`);
-        const rev = Number(res.headers.get("X-Facet-Rev") ?? this.knownRev);
-        const hadUndo = app.doc.canUndo && app.doc.objects.size > 0;
-        app.doc.load(await res.text());
-        if (hadUndo) toast("Scene replaced from the session — Undo history was cleared");
-        app.doc.resetHistory(); // stale undo closures must not apply to the new doc 
-        this.knownRev = rev;
-        this.pending.clear();
-        validateSelection();
-        emit();
-      } catch (e) {
-        toast(`Sync failed: ${e instanceof Error ? e.message : e}`, "error");
+        let backup = opts?.backup ?? false;
+        for (;;) {
+          this.downloadQueued = false;
+          this.downloadBackupQueued = false;
+          await this.downloadOnce(backup);
+          if (!this.downloadQueued) break;
+          backup = this.downloadBackupQueued;
+        }
       } finally {
         this.downloading = null;
       }
     })();
     return this.downloading;
+  }
+
+  private async downloadOnce(backupWanted: boolean): Promise<void> {
+    try {
+      const startVersion = app.doc.version;
+      const res = await fetchTimeout(this.session.documentUrl, { headers: this.auth() }, 30_000);
+      if (res.status === 404) return;
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      const rev = Number(res.headers.get("X-Facet-Rev") ?? this.knownRev);
+      const text = await res.text();
+      if (this.knownRev > 0 && rev < this.knownRev) {
+        // The server went backwards (e.g. it lost un-persisted ops): loading
+        // its older scene would erase newer work on this phone too.
+        this.localDirty = true;
+        toast("The session scene is older than this phone's copy, so it was not loaded. Your work is safe here.", "error", {
+          actionLabel: "Upload mine",
+          durationMs: 10_000,
+          onAction: () => void this.uploadDocument(rev),
+        });
+        return;
+      }
+      const editedDuringFetch = app.doc.version !== startVersion;
+      if ((backupWanted || editedDuringFetch || this.localDirty) && app.doc.objects.size > 0) {
+        // Wholesale replacement gets the same safety net as Open/New. Only
+        // when local work is actually at stake, so routine agent reloads do
+        // not churn the single backup slot over a good Open/New backup.
+        if (!(await backupCurrentScene())) {
+          this.localDirty = true;
+          toast("Could not back up your current scene, so the session scene was not loaded. Free some storage, then reopen the AI agent sheet.", "error");
+          return;
+        }
+      }
+      const hadUndo = app.doc.canUndo && app.doc.objects.size > 0;
+      const backedUp = (backupWanted || editedDuringFetch || this.localDirty) && app.doc.objects.size > 0;
+      app.doc.load(text);
+      this.localDirty = false;
+      if (hadUndo) toast(backedUp ? "Scene replaced from the session — Undo history was cleared. Previous scene: Menu → Restore previous scene." : "Scene replaced from the session — Undo history was cleared.");
+      app.doc.resetHistory(); // stale undo closures must not apply to the new doc
+      this.knownRev = rev;
+      this.pending.clear();
+      if (backupWanted) {
+        select(null);
+        resetTransientState(true);
+      } else {
+        resetTransientState(false);
+      }
+      emit();
+    } catch (e) {
+      toast(`Sync failed: ${e instanceof Error ? e.message : e}`, "error");
+    }
   }
 }

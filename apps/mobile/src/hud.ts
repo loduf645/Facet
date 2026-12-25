@@ -131,19 +131,8 @@ export function initHud(vp: Viewport): void {
     drawGizmo();
   });
 
-  let lastFpsText = "";
   const loop = () => {
     drawGizmo();
-    // FPS readout piggybacks the existing HUD loop; viewport.fps() only
-    // counts frames the render loop already drew (no extra rendering).
-    const fps = vp.fps();
-    // ms/frame is the honest number under on-demand rendering (fps tracks
-    // input rate); show both while actively rendering.
-    const fpsText = fps >= 5 ? ` · ${fps} fps · ${vp.frameMs().toFixed(0)} ms` : "";
-    if (fpsText !== lastFpsText && info.style.display !== "none" && info.dataset.base) {
-      lastFpsText = fpsText;
-      info.textContent = `${info.dataset.base}${fpsText}`;
-    }
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
@@ -157,9 +146,9 @@ export function initHud(vp: Viewport): void {
     const { min, max } = obj.mesh.bounds();
     const size = [0, 1, 2].map((i) => ((max[i] - min[i]) * Math.abs(obj.scale[i])).toFixed(2));
     const triangles = obj.mesh.faces.reduce((n, f) => n + Math.max(0, f.length - 2), 0);
-    info.dataset.base = `${obj.name} · ${triangles} tris · ${obj.mesh.positions.length} verts · ${size[0]}×${size[1]}×${size[2]} m`;
-    lastFpsText = "";
-    info.textContent = info.dataset.base;
+    // Name, triangle count and size only: fps/ms/verts read as a debug
+    // build in users' screenshots (audit 1.2.0).
+    info.textContent = `${obj.name} · ${triangles} tris · ${size[0]}×${size[1]}×${size[2]} m`;
   };
   onChange(updateInfo); // bounds/tris only change with the document; no polling interval
   updateInfo();

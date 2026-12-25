@@ -4,7 +4,8 @@ import { choiceDialog } from "./dialog";
 import { loadStoredSession, setViewHandler, SyncClient } from "./sync";
 import { loadProjectName, project, readAutosave, setProjectName, writeAutosave } from "./files";
 import { createHooks } from "./tools";
-import { initUi } from "./ui";
+import { backToObjectMode, closeTopSheet, initUi } from "./ui";
+import { registerBackButton } from "./back";
 import { startGuideIfNeeded } from "./guide";
 import { Viewport } from "./viewport";
 
@@ -12,6 +13,7 @@ const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 let viewport: Viewport;
 viewport = new Viewport(canvas, createHooks(() => viewport));
 initUi(viewport);
+registerBackButton(closeTopSheet, backToObjectMode);
 
 // Agent vision : screenshot/camera/selection requests from the MCP session.
 setViewHandler((action, params) => {
@@ -61,6 +63,9 @@ void (async () => {
       viewport.frame();
     } catch (e) {
       console.warn("autosave could not be restored", e);
+      // Never open to a silently empty scene: say what happened and
+      // where the recoverable copy lives (audit 1.2.0).
+      toast("Your previous scene could not be restored automatically. Menu → Restore previous scene may still have it.", "error", { durationMs: 7000 });
     }
   }
   // First-install guide starts only now: UI rendered, scene restored.
@@ -76,16 +81,39 @@ void (async () => {
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let lastSaved = -1;
 let saveFailureToastShown = false;
+// Single-flight: two overlapping flushes used to race for the same rotating
+// slot, and a slow older write could land after a newer one, quietly
+// restoring stale work on the next launch. Queue instead of overlapping.
+let flushing = false;
+let flushQueued = false;
 const flushAutosave = () => {
-  if (app.activeDrag || app.doc.version === lastSaved) return;
+  if (app.activeDrag) return scheduleAutosave(); // retry after the gesture settles
+  if (app.doc.version === lastSaved) return;
+  if (flushing) {
+    flushQueued = true;
+    return;
+  }
+  flushing = true;
   const version = app.doc.version;
+  let landed = false;
   void writeAutosave(app.doc.serialize()).then((ok) => {
+    landed = ok;
     if (ok) {
-      lastSaved = version; // only mark saved after the write actually landed
+      lastSaved = Math.max(lastSaved, version); // only mark saved after the write actually landed
       saveFailureToastShown = false;
     } else if (!saveFailureToastShown) {
       saveFailureToastShown = true;
       toast("Autosave failed — storage may be full. Save the project from the menu to keep it safe.", "error");
+    }
+  }).finally(() => {
+    flushing = false;
+    // Edits that arrived mid-write (or a queued flush) save right away,
+    // in order, instead of waiting for the next change that may never come.
+    // A failed write does not retry itself in a loop: the next edit (or a
+    // queued flush from backgrounding) tries again.
+    if (flushQueued || (landed && app.doc.version !== lastSaved)) {
+      flushQueued = false;
+      flushAutosave();
     }
   });
 };

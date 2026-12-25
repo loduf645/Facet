@@ -9,7 +9,7 @@ export type IconName =
   | "duplicate" | "trash" | "frame" | "rename" | "more"
   | "menu" | "undo" | "redo" | "plus" | "close"
   | "sparkle" | "check" | "warning" | "retry" | "copy"
-  | "eye" | "import" | "export" | "save" | "folder"
+  | "eye" | "eye-off" | "lock" | "unlock" | "import" | "export" | "save" | "folder"
   | "play" | "pause" | "skip-start" | "skip-end" | "key"
   | "gear" | "erase" | "fill" | "draw" | "inflate"
   | "flatten" | "pinch" | "invert" | "extrude" | "inset"
@@ -48,6 +48,9 @@ const PATHS: Record<IconName, string> = {
   retry: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3v4.5h-4.5"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V6"/>',
   eye: '<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>',
+  "eye-off": '<path d="M4 4l16 16"/><path d="M10.6 6.2A9.8 9.8 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-2.7 3.2M6.6 8A16.6 16.6 0 0 0 2.5 12S6 18 12 18c1.2 0 2.3-.2 3.3-.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.4"/>',
+  unlock: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 7.8-1.3"/><circle cx="12" cy="15.5" r="1.4"/>',
   import: '<path d="M12 4v11M7.5 11 12 15.5 16.5 11"/><path d="M4 19.5h16"/>',
   export: '<path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 19.5h16"/>',
   save: '<path d="M5 4h11l4 4v12H5Z"/><path d="M8 4v5h8V4M8 20v-6h8v6"/>',

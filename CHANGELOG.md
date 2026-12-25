@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.2.0 — Desember 2026
+
+Pembaruan terbesar sejak rilis pertama: mengedit jadi lebih terasa
+seperti aplikasi modeling sungguhan, dan karyamu lebih aman.
+
+**Baru**
+- **Daftar objek (Objects)** — semua objek dalam satu daftar: pilih,
+  pilih banyak, sembunyikan, kunci, ganti nama, hapus. Objek
+  tersembunyi tidak tampil dan tidak ikut ekspor; objek terkunci
+  tidak bisa diubah siapa pun — termasuk AI agent lewat MCP, termasuk
+  lewat material, cat, dan animasinya — sampai kamu buka kuncinya.
+- **Edit titik (Points)** di mode Edit — ketuk titik untuk memilih,
+  seret untuk memindahkannya, kunci sumbu X/Y/Z, Soft drag supaya
+  bentuk melengkung halus mengikuti titik, dan Weld untuk menyatukan
+  titik yang berdekatan.
+- **Box select** — seret kotak mengelilingi face, edge, atau titik
+  untuk memilih banyak sekaligus.
+- **Pipet warna (Pick colour)** di Paint — ketuk model untuk mengambil
+  warna aslinya, bukan warna bayangannya.
+- **Geser lebih presisi** — kunci sumbu Axis dengan garis panduan,
+  Snap 0,25 m ke grid, dan banyak objek terpilih bisa digeser bersama
+  dalam satu Undo.
+
+**Lebih nyaman**
+- Panel Transform dan Material tidak lagi menutupi model; Scale bisa
+  per sumbu, "All" menjaga proporsi, dan nilai slider bisa diketuk
+  untuk diketik persis. Di landscape panel Transform muat utuh tanpa
+  scroll.
+- Tombol Back Android berperilaku seperti yang kamu harapkan: menutup
+  dialog/panel/guide dan membatalkan mode sebelum keluar aplikasi.
+- Guide Facy sekarang sampai ke Paint; Boolean lebih mudah ditemukan;
+  preset Material jadi chip yang tidak menutup panel; daftar proyek
+  menampilkan tanggal; HUD tidak lagi menampilkan angka debug.
+
+**Karyamu lebih aman**
+- Backup sebelum scene diganti kini jujur bila gagal, download scene
+  sesi AI ber-backup bila edit lokalmu terancam, menutup dialog
+  pilihan sesi menjeda sync alih-alih menimpa, dan edit yang belum
+  terkonfirmasi server tidak lagi hilang diam-diam saat koneksi putus.
+- Save/ekspor meminta konfirmasi sebelum menimpa file; autosave yang
+  rusak memberi tahu dan menunjuk jalan pemulihan, bukan membuka
+  scene kosong diam-diam.
+- Sesi MCP benar-benar terhapus saat kamu mengakhirinya, dan hanya
+  aktivitas terautentikasi yang memperpanjang umur sesi — janji
+  hapus-otomatis di kebijakan privasi kini ditepati kode.
+- Ekspor Roblox `.rbxm` membawa warna catmu di OBJ pendampingnya
+  (vertex colours, tanpa file MTL yatim), dan objek bernama sama
+  tidak lagi saling menimpa file ekspornya.
+- File impor yang terlalu besar ditolak dengan penjelasan sebelum
+  membuat aplikasi kehabisan memori.
+
 ## 1.1.1
 
 - Perbaikan guide onboarding Facy: viewport tidak lagi kosong selama guide

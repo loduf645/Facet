@@ -65,7 +65,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .swatch { flex: 0 0 auto; width: 44px; height: 44px; display: block; }
 .swatch input { width: 44px; height: 44px; border: 1px solid var(--line); border-radius: 12px; padding: 0; background: none; }
 .strip-slider { flex: 0 0 240px; }
-.slider { display: grid; grid-template-columns: 62px 1fr 44px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.slider { display: grid; grid-template-columns: 54px 1fr 54px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .slider output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
 input[type="range"] { width: 100%; height: 30px; accent-color: var(--c); }
 
@@ -359,3 +359,68 @@ body:has(.backdrop) .hide-ui-btn { display: none; }
   .sheet .list.adjust-ops .btn { min-height: 38px; padding: 6px 12px; }
   .sheet .list.adjust-ops .btn + .btn { margin-top: 0; }
 }
+
+/* Gelombang 1: compact preview sheets (Transform/Material) keep the model
+   visible; typed slider values are real 44px targets; the hint pill leaves
+   room for the axis gizmo instead of sliding underneath it. */
+.backdrop.compact { background: transparent; }
+.backdrop.compact .sheet { max-height: 54vh; box-shadow: 0 -10px 36px rgba(0,0,0,.55); }
+@media (orientation: landscape) and (max-height: 600px) {
+  .backdrop.compact { justify-content: flex-end; }
+  .backdrop.compact .sheet { max-width: 440px; max-height: 96vh; }
+}
+.slider-value { min-width: 52px; min-height: 44px; padding: 0 4px; border: 0; border-radius: 8px;
+  background: rgba(255,255,255,.06); color: var(--text); font: inherit; text-align: right;
+  font-variant-numeric: tabular-nums; cursor: pointer; }
+.sheet details > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--muted); }
+#hint { max-width: calc(100% - 112px); margin-left: 12px; margin-right: auto; }
+@media (orientation: landscape) and (max-height: 600px) {
+  #hint { max-width: calc(100% - var(--rail) - var(--safe-left) - var(--safe-right) - 100px); margin-left: calc(var(--rail) + var(--safe-left) + 8px); }
+}
+
+/* Gelombang 3: object list rows. Main tap target selects; actions are
+   44px icon buttons with text labels for screen readers. */
+.object-row { display: flex; align-items: center; gap: 4px; padding: 4px 2px;
+  border-bottom: 1px solid var(--line); }
+.object-row.selected { background: rgba(89,208,255,.10); border-radius: 12px; }
+.object-row.is-hidden .object-name { opacity: .5; }
+.object-main { flex: 1 1 auto; min-width: 0; min-height: 48px; display: flex; flex-direction: column;
+  align-items: flex-start; justify-content: center; gap: 1px; padding: 4px 8px;
+  border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.object-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.object-action { flex: 0 0 auto; background: none; font-size: 17px; }
+.object-action.active { color: var(--accent); background: rgba(89,208,255,.14); }
+
+/* Beta-63 review fixes: toasts actually stack (absolute siblings with the
+   same bottom overlapped into an unreadable pile); Transform sections go
+   two-across in landscape so the sheet fits without scroll-ghosting, and
+   the typed-value column is inside the grid so it cannot clip off-edge. */
+#toasts { display: flex; flex-direction: column-reverse; align-items: center;
+  justify-content: flex-start; padding-bottom: calc(64px + var(--safe-bottom) + 118px); gap: 6px; }
+.toast { position: relative; left: auto; transform: none; bottom: auto; margin: 0; }
+.toast + .toast { margin-bottom: 0; }
+.transform-section h3 { margin: 12px 0 2px; }
+.transform-section p { margin: 2px 0 4px; }
+@media (orientation: landscape) and (max-height: 600px) {
+  .backdrop.compact .sheet { max-width: min(620px, 74vw); }
+  /* Independent columns, not shared grid rows: left = Position+Rotation
+     (6 sliders), right = Scale+Depth (5). Grid rows forced Scale below
+     Position+Rotation and the sheet still scrolled (beta-64 review;
+     column layout from Sonnet 5.6 problem-solving, height rechecked
+     against the real 44px range height in this stylesheet). */
+  .transform-grid { display: block; columns: 2; column-gap: 18px; }
+  .transform-section { break-inside: avoid; }
+  .transform-section:nth-child(3) { break-before: column; }
+  .transform-section h3 { margin: 4px 0 0; font-size: 12px; line-height: 16px; }
+  .transform-section p { display: none; }
+  .transform-section .slider { grid-template-columns: 30px 1fr 52px; gap: 6px; min-height: 36px; }
+  .transform-section .slider input[type="range"] { height: 36px; }
+  .transform-section .slider-value { min-height: 36px; min-width: 52px; }
+  .backdrop.compact .sheet:has(.transform-grid) { padding-bottom: calc(var(--safe-bottom) + 6px); }
+}
+
+/* Audit 1.2.0: material presets as chips — the full-width stack made the
+   landscape sheet scroll (and ghost); two columns fit beside the sliders. */
+.preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+.preset-grid .btn { margin-top: 0; min-height: 44px; }
+.preset-grid .btn.active { outline: 2px solid var(--c); outline-offset: -2px; }

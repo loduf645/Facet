@@ -15,21 +15,32 @@ export interface AppState {
   /** Object-mode taps toggle multi-selection instead of replacing it. */
   multiSelectMode: boolean;
   selectedFaces: Set<number>;
-  /** Edit-mode component selection: faces or edges ("min:max" vertex pairs). */
-  selectKind: "face" | "edge";
+  /** Edit-mode component selection: faces, edges ("min:max" pairs), or points. */
+  selectKind: "face" | "edge" | "vertex";
   selectedEdges: Set<string>;
+  selectedVertices: Set<number>;
+  /** Vertex drag axis lock, in world axes. */
+  vertexAxis: "free" | "x" | "y" | "z";
+  /** Proportional vertex drag: radius is a fraction of the object diagonal. */
+  proportional: { on: boolean; radius: number };
   moveTool: boolean;
+  /** Object-move axis lock, in world axes. */
+  moveAxis: "free" | "x" | "y" | "z";
+  /** Grid snap for object move: primary object lands on step multiples. */
+  snap: { on: boolean; step: number };
   loopCutTool: boolean;
+  /** Edit-mode box selection armed: next drag draws a selection rectangle. */
+  boxSelect: boolean;
   /** Object waiting for a surface tap (Place on surface), or null. */
   placeTargetId: string | null;
   /** Fraction of the object's size used by extrude / inset. */
   amount: number;
   sculpt: { type: SculptKind; radius: number; strength: number; invert: boolean; symmetry: boolean };
-  paint: { color: [number, number, number]; size: number; hardness: number; opacity: number; erase: boolean; layerId: string | null };
+  paint: { color: [number, number, number]; size: number; hardness: number; opacity: number; erase: boolean; layerId: string | null; picking: boolean };
   anim: { clipId: string | null; time: number; playing: boolean; autoKey: boolean };
   sync: SyncClient | null;
   /** Active sculpt/paint/move gesture mutating the doc outside execute() . */
-  activeDrag: { objectId: string; kind: "sculpt" | "paint" | "move" } | null;
+  activeDrag: { objectId: string; kind: "sculpt" | "paint" | "move" | "vertex" } | null;
 }
 
 export const app: AppState = {
@@ -41,12 +52,18 @@ export const app: AppState = {
   selectedFaces: new Set(),
   selectKind: "face",
   selectedEdges: new Set(),
+  selectedVertices: new Set(),
+  vertexAxis: "free",
+  proportional: { on: false, radius: 0.35 },
   moveTool: true,
+  moveAxis: "free",
+  snap: { on: false, step: 0.25 },
   loopCutTool: false,
+  boxSelect: false,
   placeTargetId: null,
   amount: 0.25,
   sculpt: { type: "draw", radius: 0.3, strength: 0.5, invert: false, symmetry: false },
-  paint: { color: [230, 60, 60], size: 48, hardness: 0.7, opacity: 1, erase: false, layerId: null },
+  paint: { color: [230, 60, 60], size: 48, hardness: 0.7, opacity: 1, erase: false, layerId: null, picking: false },
   anim: { clipId: null, time: 0, playing: false, autoKey: true },
   sync: null,
   activeDrag: null,
@@ -107,6 +124,7 @@ export function select(id: string | null): void {
   app.multiSelected = new Set();
   app.selectedFaces = new Set();
   app.selectedEdges = new Set();
+  app.selectedVertices = new Set();
   emit();
 }
 
@@ -124,10 +142,21 @@ export function run(cmd: Command): ExecuteResult {
   app.sync?.sendOp({ kind: "cmd", cmd });
   const result = res.result as { selectFaces?: number[]; uvCleared?: boolean } | undefined;
   if (result?.uvCleared) toast("UVs were cleared by this edit — texture won't show until you Unwrap again", "error");
-  if (result?.selectFaces) app.selectedFaces = new Set(result.selectFaces);
-  else if (cmd.type.startsWith("mesh.") && cmd.type !== "mesh.translateVertices") {
+  if (result?.selectFaces) {
+    app.selectedFaces = new Set(result.selectFaces);
+    app.selectedEdges = new Set();
+    app.selectedVertices = new Set();
+  }
+  else if (
+    cmd.type.startsWith("mesh.") &&
+    cmd.type !== "mesh.translateVertices" &&
+    cmd.type !== "mesh.proportionalTranslate"
+  ) {
+    // Topology may have renumbered vertices: a kept index would point at a
+    // different point. Pure vertex moves keep the selection for the next drag.
     app.selectedFaces = new Set();
     app.selectedEdges = new Set();
+    app.selectedVertices = new Set();
   }
   validateSelection();
   emit();
@@ -153,6 +182,7 @@ export function undo(): void {
   app.sync?.sendOp({ kind: "undo" } satisfies Operation);
   app.selectedFaces = new Set();
   app.selectedEdges = new Set();
+  app.selectedVertices = new Set();
   validateSelection();
   emit();
 }
@@ -163,6 +193,7 @@ export function redo(): void {
   app.sync?.sendOp({ kind: "redo" } satisfies Operation);
   app.selectedFaces = new Set();
   app.selectedEdges = new Set();
+  app.selectedVertices = new Set();
   validateSelection();
   emit();
 }
@@ -175,8 +206,10 @@ export function validateSelection(): void {
     app.selectedObject = null;
     app.selectedFaces = new Set();
     app.selectedEdges = new Set();
+    app.selectedVertices = new Set();
     return;
   }
+  for (const v of app.selectedVertices) if (v >= obj.mesh.vertexCount) app.selectedVertices.delete(v);
   for (const f of app.selectedFaces) if (f >= obj.mesh.faceCount) app.selectedFaces.delete(f);
   for (const e of app.selectedEdges) {
     const [a, b] = e.split(":").map(Number);
@@ -184,11 +217,35 @@ export function validateSelection(): void {
   }
 }
 
+/**
+ * Clears interaction state that points into the previous scene. Object ids
+ * restart per project, so a stale Place target / multi-select / animation
+ * clip can silently act on a different object that happens to share the id.
+ * `full` is for wholesale scene replacement (open/new/download-by-choice);
+ * routine session reloads keep selection and animation, only dropping the
+ * armed one-shot tools.
+ */
+export function resetTransientState(full = false): void {
+  app.placeTargetId = null;
+  app.loopCutTool = false;
+  app.boxSelect = false;
+  if (full) {
+    app.multiSelectMode = false;
+    app.multiSelected = new Set();
+    app.selectedFaces = new Set();
+    app.selectedEdges = new Set();
+    app.selectedVertices = new Set();
+    app.paint.layerId = null;
+    app.anim.playing = false;
+    app.anim.clipId = null;
+    app.anim.time = 0;
+  }
+  validateSelection();
+}
+
 /** Call after a change that is not a protocol command (open file, import, new project). */
 export function documentReplaced(): void {
-  app.selectedFaces = new Set();
-  app.selectedEdges = new Set();
-  validateSelection();
+  resetTransientState(true);
   emit();
   void app.sync?.uploadDocument();
 }

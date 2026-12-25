@@ -36,11 +36,12 @@ const STEPS: Step[] = [
   { mascot: "wave", text: "Hi! I'm Facy. Let's make your first model in about a minute.", nextLabel: "Start" },
   { mascot: "point", text: "Tap Add and pick any shape you like. A sphere is a good start.", auto: "added", target: "Add object" },
   { mascot: "think", text: "Drag empty space with one finger to look around your model. Pinch to zoom.", auto: "camera" },
-  { mascot: "point", text: "Tap your model to select it. The dock below shows what you can do with it.", auto: "selected" },
+  { mascot: "point", text: "Tap your model to select it. The dock below shows what you can do with it — Objects lists everything in the scene.", auto: "selected" },
   { mascot: "point", target: "Move", text: "Drag your model to move it. Don't worry — Undo is always there." },
   { mascot: "celebrate", target: "Material", auto: "material", text: "Tap Material and pick a colour. That's your model, your style." },
+  { mascot: "wand", text: "Now the fun part: tap Paint below, pick a colour, and drag across the surface. Colour wraps smoothly around edges, and Pick colour copies a colour straight from the model." },
   { mascot: "wand", text: "The mode tabs switch what you're doing: shape it, sculpt it, paint it, or animate it. Explore one at a time — there's no wrong order." },
-  { mascot: "thumbs", text: "Your work saves itself. When you're ready, export it from the menu — OBJ for Roblox, glTF for almost everything else." },
+  { mascot: "thumbs", text: "Your work saves itself. When you're ready, export it from the menu — .rbxm for Roblox, glTF for almost everything else." },
   { mascot: "wand", text: "Have an AI agent? Connect it through MCP from the menu (AI agent) and it can build alongside you. Totally optional — Facet works great by hand, too.", aiAgent: true, nextLabel: "Done" },
   { mascot: "celebrate", text: "That's it — you're a 3D modeller now. Replay this guide anytime from the menu.", nextLabel: "Start creating" },
 ];
@@ -145,14 +146,26 @@ function injectStyle(): void {
   document.head.append(style);
 }
 
-function finish(): void {
+function finish(markDone = true): void {
   document.body.classList.remove("guide-active");
   cleanup.forEach((fn) => fn());
   cleanup = [];
   card?.remove();
   card = null;
   parts = null;
-  try { localStorage.setItem(DONE_KEY, "1"); } catch { /* private mode */ }
+  if (markDone) {
+    try { localStorage.setItem(DONE_KEY, "1"); } catch { /* private mode */ }
+  }
+}
+
+/**
+ * Android Back while the guide is up: dismiss it for now without marking it
+ * done (Skip is the permanent exit; a reflex Back must not lose the guide).
+ */
+export function dismissGuideIfActive(): boolean {
+  if (!document.body.classList.contains("guide-active")) return false;
+  finish(false);
+  return true;
 }
 
 function showStep(index: number): void {
@@ -237,10 +250,10 @@ function showStep(index: number): void {
   let advanced = false;
   const advance = () => { if (advanced) return; advanced = true; index + 1 >= STEPS.length ? finish() : showStep(index + 1); };
   parts.open.style.display = step.aiAgent ? "" : "none";
-  parts.open.onclick = () => { const fn = options?.onOpenAiAgent; finish(); fn?.(); };
+  parts.open.onclick = () => { options?.onOpenAiAgent?.(); }; // guide stays: closing the sheet returns here, Done ends it
   parts.next.textContent = step.nextLabel ?? "Next";
   parts.next.onclick = advance;
-  parts.skip.onclick = finish;
+  parts.skip.onclick = () => finish();
 
   const sheetRoot = document.getElementById("sheet-root");
   if (sheetRoot) {

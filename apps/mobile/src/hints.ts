@@ -17,16 +17,18 @@ export function hintText(
   name: string | undefined,
   moveTool: boolean,
   loopCutTool: boolean,
-  selectKind: "face" | "edge" = "face",
+  selectKind: "face" | "edge" | "vertex" = "face",
   multiSelectMode = false,
   placing = false,
+  pickingColour = false,
+  boxSelect = false,
 ): string {
   switch (mode) {
     case "animate":
       return !hasObjects
         ? "Tap ＋ to add a shape first"
         : selected
-          ? "Drag the scrubber to preview · move the object, then tap Key"
+          ? "Drag the scrubber to preview · move the object, then Add key"
           : "Tap an object to animate it";
     case "object":
       return placing
@@ -41,24 +43,30 @@ export function hintText(
             : "Tap an object to select · drag empty space to orbit"
           : "Tap ＋ to add a shape";
     case "edit":
-      return !hasObjects
+      return boxSelect
+        ? "Drag a box around what you want to select"
+        : !hasObjects
         ? "Tap ＋ to add a shape first"
         : selected
           ? loopCutTool
             ? "Tap near an edge to cut a loop"
             : selectKind === "edge"
               ? "Tap edges to select them · Bevel edges in the strip"
-              : "Tap faces to select them · drag to orbit"
+              : selectKind === "vertex"
+                ? "Tap points to select · drag a point to move it"
+                : "Tap faces to select them · drag to orbit"
           : "Tap the model to select it";
     case "sculpt":
       return !hasObjects
-        ? "Tap ＋ to add a shape first"
+        ? "Tap Add a shape below first"
         : selected
           ? `Sculpting "${name}" · drag surface · edge or hold+drag to orbit`
           : "Tap the model to select it";
     case "paint":
-      return !hasObjects
-        ? "Tap ＋ to add a shape first"
+      return pickingColour
+        ? "Tap the model to pick its colour"
+        : !hasObjects
+        ? "Tap Add a shape below first"
         : selected
           ? `Painting "${name}" · drag surface · edge or hold+drag to orbit`
           : "Tap the model to select it";

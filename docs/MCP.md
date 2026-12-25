@@ -21,7 +21,7 @@ Token hanya diterima lewat header `Authorization: Bearer` — token di query str
 
 ## Tool
 
-Total 80 tool: 54 perintah + 26 baca/utilitas.
+Total 82 tool: 56 perintah + 26 baca/utilitas.
 
 Perintah (mengubah dokumen, satu langkah undo masing-masing): `facet_add_object`, `facet_create_mesh`, `facet_delete_object`, `facet_rename_object`, `facet_duplicate_object`, `facet_transform_object`, `facet_extrude_faces`, `facet_inset_faces`, `facet_subdivide`, `facet_loop_cut`, `facet_delete_faces`, `facet_move_vertices`, `facet_flip_normals`, `facet_weld_vertices`, `facet_create_material`, `facet_update_material`, `facet_assign_material`, `facet_set_material_texture`, `facet_unwrap_uv`, `facet_create_texture`, `facet_paint_stroke`, `facet_fill_texture`, `facet_adjust_texture` (invert/grayscale/brightness/contrast), `facet_sculpt_stroke`, `facet_proportional_move` (pindah vertex dengan falloff), `facet_decimate` (kurangi segitiga ke anggaran/rasio; UV dibuang, jalankan ulang `facet_unwrap_uv`), `facet_repair_mesh` (perbaiki normal, wajah rusak, lubang kecil), `facet_pack_uvs` (pack ulang island UV tanpa tumpang tindih; butuh UV), `facet_deform_mesh` (twist/bend/taper sepanjang sumbu; subdivide dulu untuk hasil halus), `facet_set_origin` (pivot ke tengah/bawah tanpa mengubah tampilan), `facet_apply_transform` (bake scale/rotasi ke vertex; keduanya ditolak untuk objek beranimasi).
 
