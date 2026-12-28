@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deleteSnapshot,
+  drainSnapshots,
   listSnapshots,
   readSnapshot,
   saveSnapshot,
@@ -107,5 +108,58 @@ describe("chunked snapshots", () => {
     expect(await listSnapshots(storage)).toEqual([]);
     expect([...storage.map.keys()].filter((k) => k.startsWith("snap:"))).toEqual([]);
     await expect(deleteSnapshot(storage, "s")).rejects.toThrow(/No snapshot named/);
+  });
+});
+
+describe("snapshot concurrency (1.3.0)", () => {
+  it("parallel saves cannot bypass the total cap or lose index entries", async () => {
+    const storage = new FakeStorage();
+    // Slow hash widens the interleave window between index read and index write.
+    const slowHash = async (text: string) => { await new Promise((r) => setTimeout(r, 5)); return hash(text); };
+    const results = await Promise.allSettled([
+      saveSnapshot(storage, "a", "a".repeat(200), info, limits, slowHash),
+      saveSnapshot(storage, "b", "b".repeat(200), info, limits, slowHash),
+    ]);
+    // totalChars is 250: exactly one may land, the other must see it and refuse.
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    const listed = await listSnapshots(storage);
+    expect(listed).toHaveLength(1);
+    expect(await readSnapshot(storage, listed[0].name, hash)).toHaveLength(200);
+  });
+
+  it("parallel overwrite of the same name stays hash-consistent", async () => {
+    const storage = new FakeStorage();
+    const slowHash = async (text: string) => { await new Promise((r) => setTimeout(r, 5)); return hash(text); };
+    await Promise.all([
+      saveSnapshot(storage, "s", "a".repeat(50), info, limits, slowHash),
+      saveSnapshot(storage, "s", "b".repeat(30), info, limits, slowHash),
+    ]);
+    const text = await readSnapshot(storage, "s", hash); // must not throw hash mismatch
+    expect(["a".repeat(50), "b".repeat(30)]).toContain(text);
+  });
+});
+
+describe("drainSnapshots (audit fix)", () => {
+  it("waits for an in-flight save so end() cannot delete under it", async () => {
+    const storage = new FakeStorage();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const origPut = storage.put.bind(storage);
+    let gated = true;
+    storage.put = (async (...args: unknown[]) => {
+      if (gated) { gated = false; await gate; }
+      return (origPut as (...a: unknown[]) => Promise<void>)(...args);
+    }) as typeof storage.put;
+    const save = saveSnapshot(storage, "s", "{}", { rev: 1, objects: 0 }, limits, hash);
+    let drained = false;
+    const drain = drainSnapshots(storage).then(() => (drained = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(drained).toBe(false);
+    release();
+    await save;
+    await drain;
+    expect(drained).toBe(true);
+    expect(await listSnapshots(storage)).toHaveLength(1);
   });
 });

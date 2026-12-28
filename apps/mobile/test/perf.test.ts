@@ -154,7 +154,10 @@ describe("paint stroke frames (audit 6.2)", () => {
     expect(layer.pixels).not.toEqual(before);
     expect(app.doc.undo()).toBe(true);
     expectPixelsEqual(layer.pixels, before);
-  });
+    // 5200 drag moves: correctness test, not a perf gate. Explicit timeout
+    // so parallel suite runs on a starved VM do not flake at the 5s default
+    // (closure pass 2026-12-26: 2.6s alone, >5s under full-suite load).
+  }, 20_000);
 
   it("cancel restores pixels and refreshes only the texture", () => {
     const objectId = addCube();

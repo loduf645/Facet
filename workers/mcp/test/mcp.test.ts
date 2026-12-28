@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FacetDocument } from "@facet/engine";
 import { toolDefinitions } from "@facet/protocol";
-import { IdempotencyCache, RateWindow, handleRpc, SERVER_INFO, TOOL_GROUPS, toolCallWeight, validatePage, type McpHost } from "../src/mcp";
+import { assertPublicHttpsUrl, IdempotencyCache, RateWindow, handleRpc, SERVER_INFO, TOOL_GROUPS, toolCallWeight, validatePage, type McpHost } from "../src/mcp";
 import { isAllowedSessionOrigin } from "../src/origin";
 
 function hostWith(view: McpHost["view"], idempotency = new IdempotencyCache(3_600_000)): McpHost {
@@ -9,7 +9,7 @@ function hostWith(view: McpHost["view"], idempotency = new IdempotencyCache(3_60
   doc.execute({ type: "object.add", primitive: "cube", name: "Cube" } as never);
   return {
     doc: () => doc,
-    apply: (op) => {
+    apply: async (op) => {
       if (op.kind === "batch") {
         const r = doc.executeBatch(op.cmds);
         return r.ok ? { ok: true, result: { results: r.results } } : { ok: false, error: `batch call ${r.index} failed: ${r.error}` };
@@ -20,7 +20,8 @@ function hostWith(view: McpHost["view"], idempotency = new IdempotencyCache(3_60
       }
       return { ok: true };
     },
-    documentReplaced: () => {},
+    documentReplaced: async () => ({ persisted: true, rev: 1 }),
+    applyTransient: async () => ({ ok: true as const }),
     view,
     snapshot: async (action, name) => ({ ok: true, action, name }),
     rev: () => 3,
@@ -559,5 +560,32 @@ describe("facet_validate paging", () => {
     }
     const bad = await call("facet_validate", { objectId: "o1", cursor: "x" }, host);
     expect((bad?.result as { isError?: boolean }).isError).toBe(true);
+  });
+});
+
+describe("idempotency + unpersisted ack (audit fix)", () => {
+  it("replays a persisted:false result; retry never re-applies the edit", async () => {
+    const cache = new IdempotencyCache(60_000);
+    let calls = 0;
+    const exec = async () => ({ content: [{ type: "text", text: JSON.stringify({ ok: true, persisted: false, n: ++calls }) }] });
+    const first = await cache.run("k1", "fp", exec);
+    const second = await cache.run("k1", "fp", exec);
+    expect(first.ok && first.replayed).toBe(false);
+    expect(second.ok && second.replayed).toBe(true);
+    expect(calls).toBe(1);
+  });
+});
+
+describe("assertPublicHttpsUrl (release gate 1.3.0)", () => {
+  it("rejects URL credentials and CGNAT 100.64/10", () => {
+    expect(() => assertPublicHttpsUrl(new URL("https://user:pass@example.com/x.png"))).toThrow();
+    expect(() => assertPublicHttpsUrl(new URL("https://100.64.1.1/x.png"))).toThrow();
+    expect(() => assertPublicHttpsUrl(new URL("https://100.127.255.1/x.png"))).toThrow();
+    expect(() => assertPublicHttpsUrl(new URL("https://localhost./x.png"))).toThrow();
+    expect(() => assertPublicHttpsUrl(new URL("https://metadata.google.internal./x.png"))).toThrow();
+  });
+  it("still allows ordinary public hosts", () => {
+    expect(() => assertPublicHttpsUrl(new URL("https://example.com/x.png"))).not.toThrow();
+    expect(() => assertPublicHttpsUrl(new URL("https://100.128.0.1/x.png"))).not.toThrow();
   });
 });

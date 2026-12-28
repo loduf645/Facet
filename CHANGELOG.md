@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.3.0 — Desember 2026
+
+Stabilisasi + kenyamanan: karyamu lebih aman di sesi AI, dan layar
+pertama lebih masuk akal.
+
+**Lebih aman**
+- Edit yang diakui server MCP kini sudah tertulis ke penyimpanan dulu;
+  kegagalan tulis dilaporkan jujur, bukan diakui palsu. Snapshot yang
+  disimpan bersamaan tidak bisa saling menimpa, restore berhenti bila
+  scene berubah di tengah jalan, dan sesi yang diakhiri tidak bisa
+  bangkit lagi.
+- File proyek rusak atau tidak wajar ditolak lebih tegas, dan autosave
+  yang rusak tidak lagi hilang diam-diam: salinannya disimpan ke
+  `Documents/Facet/recovered-autosave.facet` dan kamu diberi tahu.
+- Server MCP lebih tahan penyalahgunaan: batas sesi global per hari,
+  batas operasi kanal aplikasi, dan secret pemilik opsional
+  (`MINT_SECRET`) supaya URL server saja tidak cukup untuk membuat sesi.
+
+**Lebih nyaman**
+- Scene kosong mode Object menampilkan tiga langkah nyata (Add a
+  shape · Import · Open) alih-alih deretan tombol mati, dan aplikasi
+  menampilkan indikator memuat saat memulihkan scene sebelumnya.
+- Indikator "Autosaved HH.MM" di bawah nama proyek; menu menampilkan
+  versi dan tautan privasi; istilah Decimate/Weld/Unwrap kini
+  berpenjelasan bahasa polos.
+
+**Baru**
+- Agen AI bisa mengimpor tekstur dari PNG base64 atau URL HTTPS
+  (didekode + diskala di server), dan ekspor Roblox memperingatkan
+  material ber-transmission agar Transparency diatur manual.
+- Snap bisa dipilih 0,1/0,25/0,5/1 m (More → Snap step); pilihan Axis
+  tampil semua, bukan siklus ketuk.
+- Pencarian di daftar Objects untuk scene besar; Frame all di menu
+  More; template "Starter scene · floor + cube" di Add object.
+
 ## 1.2.0 — Desember 2026
 
 Pembaruan terbesar sejak rilis pertama: mengedit jadi lebih terasa

@@ -51,7 +51,7 @@ export type ViewAction = "screenshot" | "setCamera" | "getCamera" | "select" | "
 
 export type ServerMessage =
   | { t: "welcome"; v: number; rev: number; hasDocument: boolean }
-  | { t: "applied"; rev: number; op: Operation; origin: "app" | "agent"; id?: string; result?: unknown }
+  | { t: "applied"; rev: number; op: Operation; origin: "app" | "agent"; id?: string; result?: unknown; transient?: boolean; persisted?: boolean }
   | { t: "reload"; rev: number }
   | { t: "error"; message: string; code?: string; id?: string }
   | { t: "pong" }

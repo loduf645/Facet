@@ -340,3 +340,26 @@ describe("exportScene", () => {
     expect(exportScene("rbxm", objs, { baseName: "m" })[0].name).toBe("m.rbxm");
   });
 });
+
+describe("obj material name collisions (audit final)", () => {
+  it("same safeName materials keep separate newmtl entries and colours", () => {
+    const mesh = createCube(2);
+    const a: ExportMaterial = { name: "Red!", baseColor: [1, 0, 0, 1], metallic: 0, roughness: 0.5 };
+    const b: ExportMaterial = { name: "Red?", baseColor: [0, 0, 1, 1], metallic: 0, roughness: 0.5 };
+    const files = exportObj(
+      [
+        { name: "A", mesh, materials: [a] },
+        { name: "B", mesh, materials: [b] },
+      ],
+      { baseName: "scene" },
+    );
+    const mtl = String(files.find((f) => f.name.endsWith(".mtl"))!.data);
+    const obj = String(files.find((f) => f.name.endsWith(".obj"))!.data);
+    expect(mtl).toContain("newmtl Red\n");
+    expect(mtl).toContain("newmtl Red_2");
+    expect(mtl).toContain("Kd 1 0 0");
+    expect(mtl).toContain("Kd 0 0 1");
+    expect(obj).toContain("usemtl Red\n");
+    expect(obj).toContain("usemtl Red_2");
+  });
+});

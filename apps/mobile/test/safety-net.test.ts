@@ -123,6 +123,11 @@ describe("SyncClient.end honesty", () => {
     await expect(client.end()).resolves.toBe(true);
     expect(loadStoredSession()).toBeNull();
   });
+  it("broken stored session shape is forgotten, not crashed on", () => {
+    store.set("facet.session.v1", JSON.stringify({ hello: "world" }));
+    expect(loadStoredSession()).toBeNull();
+    expect(store.has("facet.session.v1")).toBe(false);
+  });
 });
 
 import { decideBackAction } from "../src/back";

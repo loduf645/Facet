@@ -33,7 +33,7 @@ Animasi: `facet_create_clip`, `facet_update_clip`, `facet_delete_clip`, `facet_s
 
 Baca/utilitas: `facet_get_scene`, `facet_get_mesh`, `facet_get_animation` (daftar clip, atau keyframe + pose pada waktu t), `facet_import_obj`, `facet_export` (glb/gltf + `clipId` = animasi ikut), `facet_undo`, `facet_redo`.
 
-Tool lain (cari lewat `facet_list_tools`): `facet_mirror_object`, `facet_array_object`, `facet_bevel_faces`, `facet_bevel_edges`, `facet_place_on_surface`, `facet_boolean` (union/subtract/intersect dua solid tertutup; hasil menggantikan objek pertama, objek kedua dikonsumsi kecuali `keepOther`), `facet_group_create`/`facet_group_delete`/`facet_group_set_objects` + `facet_groups` (statistik per grup), `facet_texture_add_layer`/`delete_layer`/`move_layer`/`update_layer` (visible/opacity/blend) + `facet_texture_import_image` (base64 RGBA seukuran tekstur, layer baru di atas; terpetakan via UV dan ikut ekspor GLB), `facet_set_keyframes`, `facet_anim_preset`, `facet_preview_animation`, `facet_batch` (atomik, satu undo), `facet_snapshot`, `facet_validate`, `facet_measure`, `facet_get_changes`, `facet_screenshot`, `facet_get_camera`, `facet_set_camera`, `facet_select_object`, `facet_get_selection`, `facet_query_faces`, `facet_pick`, `facet_notify`, `facet_ask`. Beberapa tool (mis. `facet_sculpt_stroke`, `facet_set_camera`, `facet_select_object`, tool tekstur) belum masuk grup mana pun, sehingga tidak muncul di sesi yang dibatasi `?tools=`.
+Tool lain (cari lewat `facet_list_tools`): `facet_mirror_object`, `facet_array_object`, `facet_bevel_faces`, `facet_bevel_edges`, `facet_place_on_surface`, `facet_boolean` (union/subtract/intersect dua solid tertutup; hasil menggantikan objek pertama, objek kedua dikonsumsi kecuali `keepOther`), `facet_group_create`/`facet_group_delete`/`facet_group_set_objects` + `facet_groups` (statistik per grup), `facet_texture_add_layer`/`delete_layer`/`move_layer`/`update_layer` (visible/opacity/blend) + `facet_texture_import_image` (pixels RGBA seukuran tekstur, atau `png` base64, atau `url` HTTPS maks 8 MB yang diambil + didekode + diskala server; layer baru di atas, terpetakan via UV dan ikut ekspor GLB), `facet_set_keyframes`, `facet_anim_preset`, `facet_preview_animation`, `facet_batch` (note: a PNG/URL `facet_texture_import_image` inside a batch needs an existing texture — create the texture first, then import; `$n.id` references cannot be decoded before the batch applies) (atomik, satu undo), `facet_snapshot`, `facet_validate`, `facet_measure`, `facet_get_changes`, `facet_screenshot`, `facet_get_camera`, `facet_set_camera`, `facet_select_object`, `facet_get_selection`, `facet_query_faces`, `facet_pick`, `facet_notify`, `facet_ask`. Semua 82 tool masuk salah satu grup. `facet_snapshot` menyimpan maks 20 snapshot per sesi, total maks 50 juta karakter.
 
 Skema lengkap: `packages/protocol/src/tools.ts` (dikirim otomatis lewat `tools/list`).
 Sesi bisa dibatasi per grup tool lewat query `?tools=read,build,mesh,anim,io`
@@ -81,9 +81,10 @@ menerima `position`/`rotation`/`scale` awal dalam satu panggilan;
 
 - ID sesi `<acak>.<HMAC>`; HMAC diverifikasi sebelum menyentuh Durable Object.
 - Token disimpan sebagai hash SHA-256; dapat diputar lewat `POST /api/sessions/:sid/rotate`.
-- Batas: 20 sesi baru/IP/jam, dokumen maks 25 MB, body MCP maks 12 MB, sesi nganggur 3 hari dihapus.
+- Batas: 20 sesi baru/IP/jam dan maks 500 sesi baru/hari per Worker, dokumen maks 25 MB, body MCP maks 12 MB, operasi kanal aplikasi maks 1.200/menit per sesi, sesi nganggur 3 hari dihapus.
+- Opsional: set secret `MINT_SECRET` di Worker agar pembuatan sesi juga menuntut header `X-Facet-Mint-Secret` (diisi di aplikasi, menu AI agent). Tanpa itu, siapa pun yang tahu URL Worker bisa membuat sesi dan memakai kuota gratis pemilik; URL perlakukan semi-rahasia.
 - Perintah gagal tidak mengubah apa pun (atomik) dan mengembalikan error terstruktur.
-- Rekomendasi produksi: aturan WAF/Rate Limiting Cloudflare pada `/api/sessions`.
+- Aturan WAF/Rate Limiting Cloudflare hanya melihat trafik bila Worker dipasang di custom domain milikmu; di `*.workers.dev` aturan zone tidak berlaku.
 - **Belum ada OAuth**; hanya bearer statis. Lihat roadmap.
 
 ## Transport

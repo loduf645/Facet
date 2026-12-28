@@ -210,3 +210,24 @@ describe("unwrap", () => {
     inUnitSquare(uvs);
   });
 });
+
+describe("paint clip on small-faced meshes (sphere)", () => {
+  it("brush spanning many small faces paints a whole disc, not shreds", () => {
+    const doc = new TextureDoc(256, 256);
+    const layer = doc.addLayer("paint");
+    // 16x16 grid of small quad faces tiling UV space, like a sphere's.
+    const uvs: [number, number][][] = [];
+    for (let gy = 0; gy < 16; gy++) for (let gx = 0; gx < 16; gx++) {
+      const u0 = gx / 16, v0 = gy / 16, u1 = (gx + 1) / 16, v1 = (gy + 1) / 16;
+      uvs.push([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+    }
+    const stroke = new StrokeSession(doc, layer.id, { ...defaultBrush, size: 96, hardness: 1, color: [255, 0, 0] }, uvs);
+    stroke.addPoint({ u: 0.5, v: 0.5, face: 136 });
+    stroke.addPoint({ u: 0.52, v: 0.5, face: 137 });
+    const px = doc.getLayer(layer.id).pixels;
+    let painted = 0;
+    for (let i = 0; i < px.length; i += 4) if (px[i] > 200 && px[i + 3] > 200) painted++;
+    // Disc r=48 area ~7238; shreds would cover a small fraction.
+    expect(painted).toBeGreaterThan(6000);
+  });
+});

@@ -3,6 +3,13 @@ export interface Env {
   RATE_LIMITER: DurableObjectNamespace;
   /** Secret used to sign session ids. Set with `wrangler secret put SESSION_SECRET`. */
   SESSION_SECRET: string;
+  /**
+   * Optional owner secret: when set, POST /api/sessions also requires the
+   * X-Facet-Mint-Secret header, so knowing the Worker URL is not enough to
+   * mint sessions and burn the owner's free-tier quota (release gate 1.3.0).
+   * Unset = previous behaviour (per-IP + global caps only).
+   */
+  MINT_SECRET?: string;
 }
 
 export const LIMITS = {
@@ -20,6 +27,14 @@ export const LIMITS = {
   helloTimeoutMs: 30_000,
   /** New sessions allowed per IP per window. */
   sessionsPerIpPerHour: 20,
+  /** Hard ceiling on new sessions per Worker per day, all IPs combined. */
+  sessionsGlobalPerDay: 500,
+  /** App-channel operations (PUT document / WS ops) per session per minute. */
+  appOpsPerMinute: 1_200,
+  /** Failed auth attempts per session per minute before 429. */
+  authFailuresPerMinute: 60,
+  /** Simultaneous app WebSockets per session. */
+  maxSocketsPerSession: 8,
   /** MCP tool calls allowed per session per fixed window (facet_batch counts per command; the number is quoted in its tool description). */
   mcpToolCallsPerMinute: 150,
   mcpRateWindowMs: 60_000,

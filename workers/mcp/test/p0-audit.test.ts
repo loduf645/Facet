@@ -7,14 +7,15 @@ function hostWithGroups(toolGroups?: string[]): McpHost {
   doc.execute({ type: "object.add", primitive: "cube", name: "Cube" } as never);
   return {
     doc: () => doc,
-    apply: (op) => {
+    apply: async (op) => {
       if (op.kind === "cmd") {
         const r = doc.execute(op.cmd);
         return r.ok ? { ok: true, result: r.result } : { ok: false, error: r.error };
       }
       return { ok: true };
     },
-    documentReplaced: () => {},
+    documentReplaced: async () => ({ persisted: true, rev: 1 }),
+    applyTransient: async () => ({ ok: true as const }),
     view: async () => ({}),
     snapshot: async () => ({ ok: true }),
     rev: () => 1,

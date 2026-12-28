@@ -185,6 +185,9 @@ function resolveRefs(value: unknown, results: unknown[]): unknown {
   return value;
 }
 
+/** Entity caps shared by load() and creation paths, so a scene that can be built can always be reopened. */
+export const ENTITY_CAPS = { objects: 5_000, materials: 2_000, textures: 2_000, clips: 1_000, groups: 1_000 } as const;
+
 export class FacetDocument {
   objects = new Map<string, SceneObject>();
   materials = new Map<string, Material>();
@@ -300,9 +303,24 @@ export class FacetDocument {
     const savedUndo = this.undoStack.slice();
     const batchGroups: Change[][] = [];
     const results: unknown[] = [];
+    // anim.setTime writes poses with no Change record (not an undo step),
+    // so a failed batch containing it used to keep the pose (1.3.0).
+    // Snapshot transforms up front only when the batch can move poses.
+    const poseSnapshot = inputs.some((c) => (c as Command).type === "anim.setTime")
+      ? new Map([...this.objects.values()].map((o) => [o.id, { position: [...o.position], rotation: [...o.rotation], scale: [...o.scale] }]))
+      : null;
     const rollback = () => {
+      // Undo first, pose snapshot last: a transform/delete after setTime
+      // records the posed values, so restoring the pose first let undo
+      // write the pose back (audit 1.3.0, DeepSeek+Sonnet).
       for (let g = batchGroups.length - 1; g >= 0; g--) {
         for (let i = batchGroups[g].length - 1; i >= 0; i--) batchGroups[g][i].undo();
+      }
+      if (poseSnapshot) {
+        for (const [id, t] of poseSnapshot) {
+          const o = this.objects.get(id);
+          if (o) { o.position = t.position as Vec3; o.rotation = t.rotation as Vec3; o.scale = t.scale as Vec3; }
+        }
       }
       this.undoStack = savedUndo;
       this.redoStack = savedRedo;
@@ -442,6 +460,14 @@ export class FacetDocument {
   }
 
   private replaceMesh(obj: SceneObject, next: EditMesh): Change {
+    // Growth cap (1.3.0): no single operation may push a mesh past
+    // 1M faces/vertices — repeated subdivide used to explode memory.
+    // Only growth past the cap is refused: a mesh imported above 1M must
+    // stay editable (flip/unwrap/decimate) instead of locking up.
+    if ((next.faceCount > 1_000_000 && next.faceCount > obj.mesh.faceCount) ||
+        (next.vertexCount > 1_000_000 && next.vertexCount > obj.mesh.vertexCount)) {
+      throw new CommandError(`Result too large (${next.faceCount.toLocaleString()} faces, limit 1,000,000); decimate first`);
+    }
     const prev = obj.mesh;
     return {
       undo: () => void (obj.mesh = prev),
@@ -537,6 +563,21 @@ export class FacetDocument {
       const clip = this.clips.get(cmd.id);
       if (clip) for (const t of clip.tracks) rejectLocked(this.objects.get(t.objectId)?.locked ? this.objects.get(t.objectId) : undefined);
     }
+    // Creation caps mirror load() (audit 1.3.0): building past a cap used
+    // to produce a file load() then refused to reopen.
+    const capCheck = (kind: keyof typeof ENTITY_CAPS, delta: number) => {
+      const size = { objects: this.objects.size, materials: this.materials.size, textures: this.textures.size, clips: this.clips.size, groups: this.groups.size }[kind];
+      if (size + delta > ENTITY_CAPS[kind]) throw new CommandError(`Scene limit reached: ${ENTITY_CAPS[kind]} ${kind}; delete some first`);
+    };
+    if (cmd.type === "object.add" || cmd.type === "object.addMesh") capCheck("objects", 1);
+    else if (cmd.type === "object.duplicate") capCheck("objects", new Set(cmd.ids?.length ? cmd.ids : [cmd.id]).size);
+    else if (cmd.type === "object.mirror" && !cmd.apply) capCheck("objects", 1);
+    else if (cmd.type === "object.array") capCheck("objects", Math.max(0, cmd.count - 1));
+    else if (cmd.type === "material.create") capCheck("materials", 1);
+    else if (cmd.type === "texture.create") capCheck("textures", 1);
+    else if (cmd.type === "anim.createClip") capCheck("clips", 1);
+    else if (cmd.type === "group.create") capCheck("groups", 1);
+
     switch (cmd.type) {
       case "object.add": {
         const kind = cmd.primitive;
@@ -628,6 +669,13 @@ export class FacetDocument {
           throw new CommandError("duplicate needs exactly one of id or ids");
         }
         const sourceIds = [...new Set(cmd.ids?.length ? cmd.ids : [cmd.id!])]; // ids:[] beside id means id (agents emit leftover empty arrays)
+        if (cmd.group) {
+          const idSet = new Set(sourceIds);
+          const copiedGroups = [...this.groups.values()].filter((g) => g.objectIds.length > 0 && g.objectIds.every((oid) => idSet.has(oid))).length;
+          if (this.groups.size + copiedGroups > ENTITY_CAPS.groups) {
+            throw new CommandError(`Scene limit reached: ${ENTITY_CAPS.groups} groups; delete some first`);
+          }
+        }
         const offset = cmd.offset ?? [0, 0, 0];
         const changes: Change[] = [];
         const idMap = new Map<string, string>();
@@ -942,6 +990,17 @@ export class FacetDocument {
       }
       case "mesh.subdivide": {
         const obj = this.object(cmd.id);
+        // Refuse before computing the exploded mesh, not after.
+        // Exact: each selected n-gon becomes n faces (faces omitted = all).
+        const selected = [...new Set(cmd.faces ?? obj.mesh.faces.map((_, i) => i))];
+        const projected = cmd.smooth
+          ? obj.mesh.faceCount * 4
+          : obj.mesh.faceCount + selected.reduce((n, f) => n + Math.max(0, (obj.mesh.faces[f]?.length ?? 1) - 1), 0);
+        // Vertices grow too (centre + edge midpoints per selected face).
+        const projectedVerts = obj.mesh.vertexCount + selected.reduce((n, f) => n + 1 + (obj.mesh.faces[f]?.length ?? 0), 0);
+        if (projected > 1_000_000 || projectedVerts > 1_000_000) {
+          throw new CommandError(`Subdivide would exceed 1,000,000 faces/vertices (about ${projected.toLocaleString()} faces); decimate first`);
+        }
         if (cmd.smooth) return { changes: [this.replaceMesh(obj, subdivideSmooth(obj.mesh))] };
         const { mesh, faces } = subdivideFaces(obj.mesh, cmd.faces);
         return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
@@ -1229,6 +1288,7 @@ export class FacetDocument {
       }
       case "texture.importImage": {
         const { doc } = this.texture(cmd.textureId);
+        if (!cmd.pixels) throw new CommandError("texture.importImage needs pixels here; png/url are decoded by the MCP server (facet_texture_import_image)");
         if (cmd.width !== doc.width || cmd.height !== doc.height) {
           throw new CommandError(`Image is ${cmd.width}x${cmd.height} but the texture is ${doc.width}x${doc.height}; scale the image first`);
         }
@@ -1412,6 +1472,9 @@ export class FacetDocument {
    * command: when a shared session is active, push the full document afterwards (a "load").
    */
   importObjects(imported: ImportedObject[]): string[] {
+    const newMaterials = imported.reduce((n, i) => n + i.materials.length, 0);
+    if (this.objects.size + imported.length > ENTITY_CAPS.objects) throw new CommandError(`Import would exceed ${ENTITY_CAPS.objects} objects; split it`);
+    if (this.materials.size + newMaterials > ENTITY_CAPS.materials) throw new CommandError(`Import would exceed ${ENTITY_CAPS.materials} materials; split it`);
     // Validate everything before touching the document: a corrupt import
     // (NaN vertices, dangling face indices) must not enter the scene.
     for (const item of imported) {
@@ -1428,13 +1491,16 @@ export class FacetDocument {
       const slots: string[] = [""];
       const slotFor = item.materials.map((m) => {
         const id = this.nextId("m");
+        const unit = (v: number) => Math.min(1, Math.max(0, v));
         const material: Material = {
           id,
           name: m.name,
-          baseColor: m.baseColor,
-          metallic: m.metallic,
-          roughness: m.roughness,
-          emissive: m.emissive ?? [0, 0, 0],
+          // Clamp to load()'s 0-1 contract: an out-of-range import must
+          // not produce a file that is rejected when reopened.
+          baseColor: m.baseColor.map(unit) as Material["baseColor"],
+          metallic: unit(m.metallic),
+          roughness: unit(m.roughness),
+          emissive: (m.emissive ?? [0, 0, 0]).map(unit) as Material["emissive"],
           textureId: null,
         };
         changes.push({ undo: () => void this.materials.delete(id), redo: () => void this.materials.set(id, material) });
@@ -1476,6 +1542,7 @@ export class FacetDocument {
           metallic: m.metallic,
           roughness: m.roughness,
           emissive: m.emissive,
+          transmission: m.transmission ?? 0,
           texture: tex ? { name: tex.name, width: tex.doc.width, height: tex.doc.height, pixels: tex.doc.flatten() } : undefined,
         };
       });
@@ -1641,6 +1708,13 @@ export class FacetDocument {
     }
     if (file.clips !== undefined && !Array.isArray(file.clips)) throw new Error("Facet file is corrupt: clips is not a list");
     if (file.groups !== undefined && !Array.isArray(file.groups)) throw new Error("Facet file is corrupt: groups is not a list");
+    // Count caps (1.3.0): generous for real scenes, fatal for crafted
+    // files that would exhaust memory before any validation runs.
+    const CAPS = ENTITY_CAPS;
+    for (const key of Object.keys(CAPS) as (keyof typeof CAPS)[]) {
+      const list = file[key] ?? [];
+      if (list.length > CAPS[key]) throw new Error(`Facet file has too many ${key} (${list.length}, limit ${CAPS[key]})`);
+    }
 
     // Build and validate everything into locals first; the live document
     // is only replaced once the whole file is known good (atomic load —
@@ -1682,9 +1756,23 @@ export class FacetDocument {
     }
     const materials = new Map<string, Material>();
     const materialIds = new Set<string>();
+    const unit = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
     for (const m of file.materials) {
       const id = claim(materialIds, m.id, "material");
-      materials.set(id, m);
+      // Material fields were trusted blindly (1.3.0): a crafted file
+      // could carry NaN-ish/string values straight into the renderer.
+      const bad =
+        typeof m.name !== "string" ||
+        !Array.isArray(m.baseColor) || m.baseColor.length !== 4 || !m.baseColor.every(unit) ||
+        !unit(m.metallic) || !unit(m.roughness) ||
+        (m.emissive !== undefined && (!vec3ok(m.emissive) || m.emissive.some((n) => n < 0))) ||
+        (m.clearcoat !== undefined && !unit(m.clearcoat)) ||
+        (m.transmission !== undefined && !unit(m.transmission)) ||
+        (m.textureId !== undefined && m.textureId !== null && typeof m.textureId !== "string");
+      if (bad) throw new Error(`Material "${m.name}" is corrupt: invalid material fields`);
+      // Older files may omit emissive/textureId; a dangling textureId
+      // degrades to no texture instead of rejecting the whole file.
+      materials.set(id, { ...m, emissive: (m.emissive ?? [0, 0, 0]).map((n) => Math.min(1, n)) as [number, number, number], textureId: m.textureId && textures.has(m.textureId) ? m.textureId : null });
     }
     const groups = new Map<string, Group>();
     const groupIds = new Set<string>();
@@ -1696,7 +1784,9 @@ export class FacetDocument {
       groups.set(id, { id, name: g.name, objectIds: [...g.objectIds] });
     }
     const clips = new Map<string, Clip>();
+    const clipIds = new Set<string>();
     for (const c of file.clips ?? []) {
+      claim(clipIds, c.id, "clip");
       const problems = validateClip(c);
       if (problems.length > 0) throw new Error(`Clip "${c.name}" is corrupt: ${problems[0]}`);
       clips.set(c.id, c);

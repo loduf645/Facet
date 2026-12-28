@@ -10,8 +10,7 @@ the user. It works fully without MCP; the server is self-hosted per user.
 - `pnpm install`, then `pnpm -r typecheck && pnpm -r test`.
 - `pnpm dev:app` runs the app in a browser; `pnpm dev:mcp` runs the worker
   locally (copy `workers/mcp/.dev.vars.example` to `.dev.vars` first).
-- Read `docs/DEV-GUIDE.md`, `docs/PRD.md` (especially §14), and
-  `docs/ARCHITECTURE.md` before large changes.
+- Read `docs/DEV-GUIDE.md` and `docs/ARCHITECTURE.md` before large changes.
 
 ## Rules of the codebase
 

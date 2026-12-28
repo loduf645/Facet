@@ -1,5 +1,5 @@
 import type { CreateSessionResponse } from "@facet/protocol";
-import { makeSessionId, randomToken, sha256Hex, verifySessionId } from "./crypto";
+import { makeSessionId, randomToken, safeEqual, sha256Hex, verifySessionId } from "./crypto";
 import { LIMITS, type Env } from "./env";
 import { isAllowedSessionOrigin } from "./origin";
 
@@ -9,7 +9,7 @@ export { RateLimiter } from "./ratelimit";
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id, Accept, If-Match, X-Facet-Rev",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id, Accept, If-Match, X-Facet-Rev, X-Facet-Mint-Secret",
   "Access-Control-Expose-Headers": "X-Facet-Rev",
   "Access-Control-Max-Age": "86400",
 };
@@ -84,6 +84,20 @@ async function createSession(request: Request, env: Env): Promise<Response> {
   ).json()) as { allowed: boolean; retryAfterSeconds: number };
   if (!verdict.allowed) {
     return json({ error: "Too many sessions created, try again later" }, 429, { "Retry-After": String(verdict.retryAfterSeconds) });
+  }
+  if (env.MINT_SECRET) {
+    const given = request.headers.get("X-Facet-Mint-Secret") ?? "";
+    if (!safeEqual(await sha256Hex(given), await sha256Hex(env.MINT_SECRET))) {
+      return json({ error: "This server requires its owner secret to create a session" }, 401);
+    }
+  }
+  // Global ceiling: rotating IPs must not mint unbounded sessions/DOs.
+  const global = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName("__global_mint__"));
+  const globalVerdict = (await (
+    await global.fetch(`https://limiter/?limit=${LIMITS.sessionsGlobalPerDay}&windowMs=86400000`)
+  ).json()) as { allowed: boolean; retryAfterSeconds: number };
+  if (!globalVerdict.allowed) {
+    return json({ error: "This server has reached its daily session limit, try again later" }, 429, { "Retry-After": String(globalVerdict.retryAfterSeconds) });
   }
 
   const sessionId = await makeSessionId(env.SESSION_SECRET);

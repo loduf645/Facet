@@ -26,7 +26,7 @@ export function decideBackAction(s: {
   return "exit";
 }
 
-export function registerBackButton(closeTopSheet: () => boolean, backToObjectMode: () => void): void {
+export function registerBackButton(closeTopSheet: () => boolean, backToObjectMode: () => void, beforeExit?: () => Promise<void>): void {
   if (!Capacitor.isNativePlatform()) return;
   void App.addListener("backButton", () => {
     // Dialog/sheet/guide closers report whether they consumed the press;
@@ -45,6 +45,13 @@ export function registerBackButton(closeTopSheet: () => boolean, backToObjectMod
       backToObjectMode(); // through setMode: pauses animation, disarms tools
       return;
     }
-    void App.exitApp();
+    // Flush the autosave debounce first: Back-exit is the most common way
+    // out on Android and must not drop the last edits (audit final).
+    void (async () => {
+      try {
+        await Promise.race([beforeExit?.(), new Promise((r) => setTimeout(r, 2000))]);
+      } catch { /* exit anyway */ }
+      await App.exitApp();
+    })();
   });
 }

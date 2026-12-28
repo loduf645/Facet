@@ -34,8 +34,12 @@ Secret GitHub: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_
    pemilik: AAB bisa dirilis ulang ke Play oleh pihak lain; APK debug
    tidak lagi berguna sejak signing rilis stabil) dan build tag
    gagal bila secret keystore kosong, supaya APK unsigned tidak terbit.
-   `versionName` = tag tanpa huruf `v`; `versionCode` = 11000 + nomor run GitHub
-   (lantai versi supaya monoton lintas repo).
+   `versionName` = tag tanpa huruf `v`; `versionCode` deterministik dari
+   versi (tag `v1.3.0` → 13000; beta manual 129xx, di bawah rilisnya
+   tapi di atas rilis sebelumnya). Tag wajib sama dengan versi
+   `apps/mobile/package.json` dan judul teratas `CHANGELOG.md`, dan
+   publikasi apa pun (tag maupun beta manual) menolak jalan tanpa
+   secret keystore supaya APK unsigned tidak pernah terbit.
 2. **Deploy Worker MCP lebih dulu** sebelum mengumumkan APK baru:
    protokol sinkronisasi naik ke v2 di 1.1.0, aplikasi lama akan ditolak
    Worker baru dan aplikasi baru ditolak Worker lama — ketidakcocokan

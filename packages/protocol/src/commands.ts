@@ -299,9 +299,11 @@ export const commandShapes = {
     textureId: id,
     layerId: id.optional().describe("Target layer (default: a new layer on top)"),
     name: z.string().max(120).optional().describe("Name for the new layer"),
-    width: z.number().int().min(1).max(4096).describe("Must equal the texture width (scale the image first)"),
-    height: z.number().int().min(1).max(4096).describe("Must equal the texture height"),
-    pixels: z.string().min(4).max(12_000_000).describe("Base64 RGBA bytes, row 0 = top of image, straight alpha"),
+    width: z.number().int().min(1).max(4096).optional().describe("With pixels: must equal the texture width. With png/url: ignored (image is scaled to the texture)"),
+    height: z.number().int().min(1).max(4096).optional().describe("With pixels: must equal the texture height"),
+    pixels: z.string().min(4).max(12_000_000).optional().describe("Base64 RGBA bytes, row 0 = top of image, straight alpha"),
+    png: z.string().min(4).max(12_000_000).optional().describe("Base64 PNG file (preferred for large textures; decoded and scaled to the texture size by the MCP server)"),
+    url: z.string().url().max(2048).optional().describe("HTTPS URL of a PNG (fetched by the MCP server, max 8 MB, scaled to the texture size)"),
   },
   "sculpt.stroke": {
     id,
@@ -356,6 +358,16 @@ export type CommandType = keyof typeof commandShapes;
 const withType = <T extends CommandType>(type: T) =>
   z.strictObject({ type: z.literal(type), ...commandShapes[type] });
 
+// texture.importImage: exactly one source; pixels needs explicit dimensions.
+const importImageSchema = z.strictObject({ type: z.literal("texture.importImage"), ...commandShapes["texture.importImage"] })
+  .superRefine((cmd, ctx) => {
+    const sources = [cmd.pixels, cmd.png, cmd.url].filter((v) => v !== undefined).length;
+    if (sources !== 1) ctx.addIssue({ code: "custom", message: "give exactly one of pixels, png, url" });
+    if (cmd.pixels && (cmd.width === undefined || cmd.height === undefined)) {
+      ctx.addIssue({ code: "custom", message: "width and height are required with pixels" });
+    }
+  });
+
 export const commandSchema = z.discriminatedUnion("type", [
   withType("object.add"),
   withType("object.addMesh"),
@@ -402,7 +414,7 @@ export const commandSchema = z.discriminatedUnion("type", [
   withType("texture.deleteLayer"),
   withType("texture.moveLayer"),
   withType("texture.updateLayer"),
-  withType("texture.importImage"),
+  importImageSchema,
   withType("sculpt.stroke"),
   withType("anim.createClip"),
   withType("anim.deleteClip"),

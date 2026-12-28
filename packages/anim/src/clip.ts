@@ -97,6 +97,7 @@ export function sampleTrack(track: Track, time: number): Vec3 | null {
 export function normalizeTime(clip: Clip, time: number): number {
   if (clip.duration <= 0) return 0;
   if (clip.loop) {
+    if (time === clip.duration) return clip.duration; // end pose stays reachable
     const m = time % clip.duration;
     return m < 0 ? m + clip.duration : m;
   }

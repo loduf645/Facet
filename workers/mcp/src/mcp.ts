@@ -1,6 +1,7 @@
 import { importObj, bytesToBase64 } from "@facet/io";
 import { ENGINES, FILE_VERSION, measureScene, pickFace, presetKeyframes, queryFaces, validateScene, type FacetDocument } from "@facet/engine";
 import { commandFromToolCall, isReadTool, readToolSchemas, splitIdempotencyKey, toolDefinitions, type Operation } from "@facet/protocol";
+import { decodePng, resizeRgba } from "./png-decode";
 
 /**
  * Model Context Protocol over "Streamable HTTP", stateless JSON mode:
@@ -8,7 +9,7 @@ import { commandFromToolCall, isReadTool, readToolSchemas, splitIdempotencyKey, 
  * This file is runtime-agnostic so it can be unit tested without Workers.
  */
 
-export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.2.0" };
+export const SERVER_INFO = { name: "facet", title: "Facet 3D", version: "1.3.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_EXPORT_CHARS = 1_500_000;
 
@@ -21,9 +22,11 @@ Workflow: call facet_get_scene first. You can see the scene with facet_screensho
 export interface McpHost {
   doc(): FacetDocument;
   /** Applies an operation in the shared session (execute + revision + broadcast). */
-  apply(op: Operation): { ok: true; result?: unknown } | { ok: false; error: string };
+  apply(op: Operation): Promise<{ ok: true; result?: unknown; persisted?: boolean } | { ok: false; error: string }>;
+  /** Pose-only apply for previews: no rev bump, no persist. */
+  applyTransient(op: Operation): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Call after mutating the document outside `apply` (e.g. import) so clients reload it. */
-  documentReplaced(): void;
+  documentReplaced(): Promise<{ persisted: boolean; rev: number }>;
   /** Ask the connected app to perform a view action (screenshot/camera/selection). */
   view(action: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
   snapshot(action: string, name?: string): Promise<unknown>;
@@ -140,6 +143,9 @@ export class IdempotencyCache {
       const result = await entry.promise;
       entry.settled = true;
       // Failures and oversized results are not remembered: retrying them re-executes.
+      // persisted:false results ARE cached and replayed: the edit was
+      // applied and broadcast, so re-executing on retry would apply it
+      // twice. The alarm retry lands the write; the ack stays honest.
       const failed = typeof result === "object" && result !== null && (result as { isError?: unknown }).isError === true;
       if (failed || JSON.stringify(result).length > 512_000) this.entries.delete(key);
       else {
@@ -471,14 +477,143 @@ function cpuGuard(cmd: { type: string; [k: string]: any }): string | null {
   return null;
 }
 
+const PNG_URL_MAX_BYTES = 8_000_000;
+
+/** Normalizes an IP literal in any notation (decimal/octal/hex/mapped) to dotted IPv4, or null. */
+function normalizeIpv4(host: string): string | null {
+  const mapped = host.match(/^::ffff:(.+)$/i);
+  const h = mapped ? mapped[1] : host;
+  const parts = h.split(".");
+  const num = (t: string): number | null => {
+    if (/^0x[0-9a-f]+$/i.test(t)) return parseInt(t, 16);
+    if (/^0[0-7]+$/.test(t)) return parseInt(t, 8);
+    if (/^\d+$/.test(t)) return parseInt(t, 10);
+    return null;
+  };
+  if (parts.length === 1) {
+    const n = num(parts[0]);
+    if (n === null || n > 0xffffffff) return null;
+    return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+  }
+  if (parts.length > 4) return null;
+  const nums = parts.map(num);
+  if (nums.some((n) => n === null)) return null;
+  // inet_aton shorthand: last part spans the remaining bytes.
+  const last = nums[nums.length - 1]!;
+  const head = nums.slice(0, -1);
+  if (head.some((n) => n! > 255) || last >= 256 ** (5 - parts.length)) return null;
+  const bytes = [...head];
+  for (let i = parts.length - 1; i < 4; i++) bytes.push((last >>> (8 * (3 - i))) & 255);
+  return bytes.join(".");
+}
+
+export function assertPublicHttpsUrl(parsed: URL): void {
+  if (parsed.protocol !== "https:") throw new Error("url must be https");
+  if (parsed.port && parsed.port !== "443") throw new Error("url port is not allowed");
+  if (parsed.username || parsed.password) throw new Error("url credentials are not allowed");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, ""); // trailing dot: localhost. == localhost
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("url host is not allowed");
+  }
+  const v4 = normalizeIpv4(host);
+  if (!v4 && /^[0-9.]+$/.test(host)) throw new Error("url host is not allowed"); // malformed numeric host
+  if (v4) {
+    const [a, b] = v4.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || (a === 169 && b === 254) || a >= 224 ||
+        (a === 100 && b >= 64 && b <= 127)) { // 100.64/10 CGNAT
+      throw new Error("url host is not allowed");
+    }
+    return;
+  }
+  if (host.includes(":")) {
+    // IPv6 literal: only global unicast 2000::/3 (mapped v4 handled above).
+    const first = parseInt(host.split(":")[0] || "0", 16);
+    if (!(first >= 0x2000 && first < 0x4000)) throw new Error("url host is not allowed");
+  }
+}
+
+/** Fetches an HTTPS PNG, re-validating every redirect hop, body capped while streaming. */
+async function fetchPngUrl(url: string): Promise<Uint8Array> {
+  let current = new URL(url);
+  for (let hop = 0; hop <= 3; hop++) {
+    assertPublicHttpsUrl(current);
+    const res = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) throw new Error(`fetching PNG failed: HTTP ${res.status} without Location`);
+      current = new URL(location, current);
+      continue;
+    }
+    if (!res.ok) throw new Error(`fetching PNG failed: HTTP ${res.status}`);
+    const declared = Number(res.headers.get("content-length") ?? 0);
+    if (declared > PNG_URL_MAX_BYTES) throw new Error("PNG at url is larger than 8 MB");
+    if (!res.body) throw new Error("PNG response has no body");
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > PNG_URL_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error("PNG at url is larger than 8 MB");
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) { bytes.set(c, at); at += c.length; }
+    return bytes;
+  }
+  throw new Error("PNG url redirects too many times");
+}
+
+/** Decodes a png/url texture import into the plain pixels command. */
+async function resolveTextureImport(
+  cmd: Extract<import("@facet/protocol").Command, { type: "texture.importImage" }>,
+  host: McpHost,
+): Promise<{ cmd: import("@facet/protocol").Command; sourceSize: string; scaledTo: string }> {
+  const bytes = cmd.png
+    ? Uint8Array.from(atob(cmd.png.replace(/^data:image\/png;base64,/, "")), (c) => c.charCodeAt(0))
+    : await fetchPngUrl(cmd.url!);
+  const img = await decodePng(bytes);
+  const tex = host.doc().textures.get(cmd.textureId);
+  if (!tex) throw new Error(`Unknown texture "${cmd.textureId}"`);
+  const scaled = resizeRgba(img, tex.doc.width, tex.doc.height);
+  let bin = "";
+  for (let i = 0; i < scaled.length; i += 0x8000) bin += String.fromCharCode(...scaled.subarray(i, i + 0x8000));
+  return {
+    cmd: { type: "texture.importImage", textureId: cmd.textureId, layerId: cmd.layerId, name: cmd.name, width: tex.doc.width, height: tex.doc.height, pixels: btoa(bin) },
+    sourceSize: `${img.width}x${img.height}`,
+    scaledTo: `${tex.doc.width}x${tex.doc.height}`,
+  };
+}
+
 async function callTool(name: string, args: unknown, host: McpHost) {
   if (!isReadTool(name)) {
     const parsed = commandFromToolCall(name, args);
     if (!parsed.ok) return textResult(`Invalid arguments: ${parsed.error}`, true);
     const guard = cpuGuard(parsed.command);
     if (guard) return textResult(`Error: ${guard}`, true);
-    const res = host.apply({ kind: "cmd", cmd: parsed.command });
-    return res.ok ? textResult({ ok: true, ...(res.result as object | undefined) }) : textResult(`Error: ${res.error}`, true);
+    // PNG/URL texture import (agent feedback): decode + scale here, then
+    // apply the plain pixels command so undo/broadcast stay identical.
+    if (parsed.command.type === "texture.importImage" && (parsed.command.png || parsed.command.url)) {
+      try {
+        const resolved = await resolveTextureImport(parsed.command, host);
+        const res = await host.apply({ kind: "cmd", cmd: resolved.cmd });
+        return res.ok
+          ? textResult({ ok: true, ...(res.result as object | undefined), sourceSize: resolved.sourceSize, scaledTo: resolved.scaledTo, ...(res.persisted === false ? { persisted: false, warning: "Imported in memory but storage write failed; retrying automatically." } : {}) })
+          : textResult(`Error: ${res.error}`, true);
+      } catch (e) {
+        return textResult(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
+      }
+    }
+    const res = await host.apply({ kind: "cmd", cmd: parsed.command });
+    return res.ok
+      ? textResult({ ok: true, ...(res.result as object | undefined), ...(res.persisted === false ? { persisted: false, warning: "Edit applied in memory but storage write failed; retrying automatically. It may be lost if the session is evicted before the retry lands." } : {}) })
+      : textResult(`Error: ${res.error}`, true);
   }
 
   const schema = readToolSchemas[name];
@@ -494,7 +629,7 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       const needle = typeof input.query === "string" ? input.query.toLowerCase() : null;
       const tools = visibleTools(host)
         .map((t) => ({ t, group: groupOf(t.name) }))
-        .filter(({ t, group }) => (!input.group || group === input.group) && (!needle || `${t.name} ${t.title} ${t.description}`.toLowerCase().includes(needle)))
+        .filter(({ t, group }) => (!input.group || group === input.group || (TOOL_GROUPS[input.group]?.includes(t.name) ?? false)) && (!needle || `${t.name} ${t.title} ${t.description}`.toLowerCase().includes(needle)))
         .map(({ t, group }) => ({
           name: t.name,
           title: t.title,
@@ -522,8 +657,8 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       const imported = importObj(input.text, input.name ?? "Imported");
       if (imported.objects.length === 0) return textResult(`Error: ${imported.warnings.join("; ") || "nothing to import"}`, true);
       const ids = doc.importObjects(imported.objects);
-      host.documentReplaced();
-      return textResult({ ok: true, ids, warnings: imported.warnings });
+      const replaced = await host.documentReplaced();
+      return textResult({ ok: true, ids, warnings: imported.warnings, ...(replaced.persisted ? {} : { persisted: false, warning: "Import applied in memory but storage write failed; retrying automatically." }) });
     }
     case "facet_export": {
       if (doc.objects.size === 0) return textResult("Error: the scene is empty", true);
@@ -538,6 +673,11 @@ async function callTool(name: string, args: unknown, host: McpHost) {
           ? { name: f.name, mime: f.mime, encoding: "utf8", data: f.data }
           : { name: f.name, mime: f.mime, encoding: "base64", data: bytesToBase64(f.data) },
       );
+      const warnings: string[] = [];
+      if (input.format === "obj" || input.format === "rbxm") {
+        const glassy = [...new Set([...doc.materials.values()].filter((m) => (m.transmission ?? 0) > 0).map((m) => m.name))];
+        for (const n of glassy) warnings.push(`Material "${n}" uses transmission (glass-like); Roblox ignores it — set Transparency manually on the imported part.`);
+      }
       const size = encoded.reduce((n, f) => n + f.data.length, 0);
       if (size > MAX_EXPORT_CHARS) {
         return textResult(
@@ -545,7 +685,7 @@ async function callTool(name: string, args: unknown, host: McpHost) {
           true,
         );
       }
-      return textResult({ ok: true, files: encoded });
+      return textResult({ ok: true, files: encoded, ...(warnings.length ? { warnings } : {}) });
     }
     case "facet_screenshot": {
       const views = input.position ? ["perspective"] : ((input.views as string[] | undefined) ?? ["perspective"]);
@@ -578,8 +718,8 @@ async function callTool(name: string, args: unknown, host: McpHost) {
         base: { position: obj.position, rotation: obj.rotation, scale: obj.scale },
         axis: input.axis, amount: input.amount, cycles: input.cycles,
       }).map((k) => ({ objectId: obj.id, ...k }));
-      const applied = host.apply({ kind: "cmd", cmd: { type: "anim.setKeys", clipId: clip.id, keys } });
-      return applied.ok ? textResult({ ok: true, keys: keys.length }) : textResult(`Error: ${applied.error}`, true);
+      const applied = await host.apply({ kind: "cmd", cmd: { type: "anim.setKeys", clipId: clip.id, keys } });
+      return applied.ok ? textResult({ ok: true, keys: keys.length, ...(applied.persisted === false ? { persisted: false, warning: "Keys applied in memory but storage write failed; retrying automatically." } : {}) }) : textResult(`Error: ${applied.error}`, true);
     }
     case "facet_preview_animation": {
       const clip = doc.clips.get(input.clipId);
@@ -590,14 +730,15 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       try {
         for (let i = 0; i < frames; i++) {
           const time = (clip.duration * i) / frames;
-          host.apply({ kind: "cmd", cmd: { type: "anim.setTime", clipId: clip.id, time } });
+          const posed = await host.applyTransient({ kind: "cmd", cmd: { type: "anim.setTime", clipId: clip.id, time } });
+          if (!posed.ok) return textResult(`Error: ${posed.error}`, true);
           const shot = (await host.view("screenshot", { views: [cam], width: input.width ?? 640, wireframe: false, highlightFaces: null })) as { dataUrl: string };
           if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(shot.dataUrl)) return textResult("Error: invalid frame from app", true);
           content.push({ type: "image", data: shot.dataUrl.replace(/^data:image\/jpeg;base64,/, ""), mimeType: "image/jpeg" });
           content.push({ type: "text", text: `t=${time.toFixed(2)}s` });
         }
       } finally {
-        host.apply({ kind: "cmd", cmd: { type: "anim.setTime", clipId: clip.id, time: 0 } });
+        await host.applyTransient({ kind: "cmd", cmd: { type: "anim.setTime", clipId: clip.id, time: 0 } });
       }
       return { content };
     }
@@ -625,16 +766,24 @@ async function callTool(name: string, args: unknown, host: McpHost) {
     case "facet_batch": {
       if (JSON.stringify(input.calls).length > 500_000) return textResult("Error: batch payload too large (500k chars); split it", true);
       const cmds = [];
+      let textureImports = 0;
       for (let i = 0; i < input.calls.length; i++) {
         const parsed = commandFromToolCall(input.calls[i].tool, input.calls[i].args ?? {});
         if (!parsed.ok) return textResult(`Error: batch call ${i} (${input.calls[i].tool}): ${parsed.error}`, true);
         const guard = cpuGuard(parsed.command); // batch must not bypass the Worker CPU guard
         if (guard) return textResult(`Error: batch call ${i} (${input.calls[i].tool}): ${guard}`, true);
-        cmds.push(parsed.command);
+        if (parsed.command.type === "texture.importImage" && (parsed.command.png || parsed.command.url)) {
+          if (++textureImports > 4) return textResult("Error: at most 4 PNG/URL texture imports per batch; split it", true);
+          try {
+            cmds.push((await resolveTextureImport(parsed.command, host)).cmd);
+          } catch (e) {
+            return textResult(`Error: batch call ${i} (${input.calls[i].tool}): ${e instanceof Error ? e.message : String(e)}`, true);
+          }
+        } else cmds.push(parsed.command);
       }
-      const res = host.apply({ kind: "batch", cmds });
+      const res = await host.apply({ kind: "batch", cmds });
       return res.ok
-        ? textResult({ ok: true, results: (res.result as { results: unknown[] }).results })
+        ? textResult({ ok: true, results: (res.result as { results: unknown[] }).results, ...(res.persisted === false ? { persisted: false, warning: "Batch applied in memory but storage write failed; retrying automatically." } : {}) })
         : textResult(`Error: batch failed and rolled back: ${res.error}`, true);
     }
     case "facet_snapshot":
@@ -677,8 +826,8 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       return textResult(host.changes(input.sinceRev));
     case "facet_undo":
     case "facet_redo": {
-      const res = host.apply({ kind: name === "facet_undo" ? "undo" : "redo" });
-      return res.ok ? textResult({ ok: true }) : textResult(`Error: ${res.error}`, true);
+      const res = await host.apply({ kind: name === "facet_undo" ? "undo" : "redo" });
+      return res.ok ? textResult({ ok: true, ...(res.persisted === false ? { persisted: false, warning: "Applied in memory but storage write failed; retrying automatically." } : {}) }) : textResult(`Error: ${res.error}`, true);
     }
   }
   return textResult(`Error: unhandled tool ${name}`, true);

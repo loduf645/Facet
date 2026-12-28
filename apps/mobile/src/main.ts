@@ -2,7 +2,7 @@ import "./style.css";
 import { app, emit, onChange, select, toast, validateSelection } from "./state";
 import { choiceDialog } from "./dialog";
 import { loadStoredSession, setViewHandler, SyncClient } from "./sync";
-import { loadProjectName, project, readAutosave, setProjectName, writeAutosave } from "./files";
+import { loadProjectName, preserveDamagedAutosave, project, readAutosaveState, setProjectName, writeAutosave } from "./files";
 import { createHooks } from "./tools";
 import { backToObjectMode, closeTopSheet, initUi } from "./ui";
 import { registerBackButton } from "./back";
@@ -13,7 +13,7 @@ const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 let viewport: Viewport;
 viewport = new Viewport(canvas, createHooks(() => viewport));
 initUi(viewport);
-registerBackButton(closeTopSheet, backToObjectMode);
+registerBackButton(closeTopSheet, backToObjectMode, async () => { await flushAutosaveNow(); });
 
 // Agent vision : screenshot/camera/selection requests from the MCP session.
 setViewHandler((action, params) => {
@@ -50,9 +50,32 @@ setViewHandler((action, params) => {
   }
 });
 
+// Restore gate: the UI renders before the async restore lands, and the
+// empty-state invites edits that the restored scene would then silently
+// overwrite on a slow phone. Block input until restore settles.
+const restoreGate = document.createElement("div");
+restoreGate.className = "restore-gate";
+restoreGate.setAttribute("role", "status");
+restoreGate.textContent = "Loading your scene…";
+document.body.appendChild(restoreGate);
+
+let restoreDone = false;
 // restore the previous session's scene
 void (async () => {
-  const saved = await readAutosave();
+ try {
+  const { text: saved, damagedText } = await readAutosaveState();
+  if (damagedText) {
+    const where = await preserveDamagedAutosave(damagedText);
+    toast(
+      saved
+        ? "One autosave copy was damaged; your scene was restored from the good copy and the damaged one was kept aside."
+        : where
+          ? `Your previous scene could not be opened (damaged or too large for this version). A copy was saved${where !== "aside" ? ` to ${where}/recovered-autosave.facet` : " aside"} so it is not lost.`
+          : "Your previous scene could not be opened (damaged or too large for this version), and saving a copy failed too — storage may be full.",
+      "error",
+      { durationMs: 9000 },
+    );
+  }
   if (saved) {
     try {
       app.doc.load(saved);
@@ -68,6 +91,10 @@ void (async () => {
       toast("Your previous scene could not be restored automatically. Menu → Restore previous scene may still have it.", "error", { durationMs: 7000 });
     }
   }
+ } finally {
+  restoreDone = true;
+  restoreGate.remove(); // never lock the app behind the loading overlay
+ }
   // First-install guide starts only now: UI rendered, scene restored.
   startGuideIfNeeded();
   const session = loadStoredSession();
@@ -87,7 +114,8 @@ let saveFailureToastShown = false;
 let flushing = false;
 let flushQueued = false;
 const flushAutosave = () => {
-  if (app.activeDrag) return scheduleAutosave(); // retry after the gesture settles
+  if (!restoreDone) return; // never overwrite the stored scene before restore reads it
+  if (app.activeDrag || app.transientPose) return scheduleAutosave(); // retry after gesture/preview settles
   if (app.doc.version === lastSaved) return;
   if (flushing) {
     flushQueued = true;
@@ -96,7 +124,14 @@ const flushAutosave = () => {
   flushing = true;
   const version = app.doc.version;
   let landed = false;
-  void writeAutosave(app.doc.serialize()).then((ok) => {
+  let serialized: string;
+  try {
+    serialized = app.doc.serialize();
+  } catch {
+    flushing = false;
+    return;
+  }
+  void writeAutosave(serialized).then((ok) => {
     landed = ok;
     if (ok) {
       lastSaved = Math.max(lastSaved, version); // only mark saved after the write actually landed
@@ -128,6 +163,21 @@ const scheduleAutosave = () => {
 onChange(() => {
   if (app.doc.version !== lastSaved) scheduleAutosave();
 });
+/** Immediate autosave for Back-exit: waits for the write to land. */
+async function flushAutosaveNow(): Promise<void> {
+  clearTimeout(saveTimer);
+  if (!restoreDone || app.activeDrag || app.transientPose || app.doc.version === lastSaved) return;
+  // Join the single-flight queue instead of racing the debounce flush.
+  for (let i = 0; flushing && i < 40; i++) await new Promise((r) => setTimeout(r, 50));
+  if (flushing || app.doc.version === lastSaved) return;
+  flushing = true;
+  try {
+    const version = app.doc.version;
+    if (await writeAutosave(app.doc.serialize())) lastSaved = Math.max(lastSaved, version);
+  } finally {
+    flushing = false;
+  }
+}
 // Closing/backgrounding must not lose the last edits inside the debounce window.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") flushAutosave();

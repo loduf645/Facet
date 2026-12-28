@@ -124,8 +124,13 @@ function injectStyle(): void {
     .guide-card.compact .guide-progress { display: none; }
     .guide-card.compact .guide-btn { min-height: 38px; padding: 0 14px; }
     .guide-card.compact .guide-skip { position: static; min-height: 38px; }
+    @media (orientation: landscape) {
+      /* Never cover the mode tab rail on the left. */
+      .guide-card { left: calc(var(--rail, 72px) + env(safe-area-inset-left, 0px) + 10px); }
+      .guide-card.compact { left: calc(var(--rail, 72px) + env(safe-area-inset-left, 0px) + 8px); }
+    }
     @media (orientation: landscape) and (max-height: 500px) {
-      .guide-card { left: 10px; max-width: 420px; padding: 10px 12px;
+      .guide-card { max-width: 420px; padding: 10px 12px;
         bottom: calc(116px + env(safe-area-inset-bottom, 0px)); }
       .guide-mascot { width: 56px; height: 56px; }
       .guide-text { font-size: 13.5px; margin-bottom: 8px; }
@@ -133,7 +138,7 @@ function injectStyle(): void {
       .guide-skip { min-height: 40px; }
     }
     @media (orientation: portrait) {
-      .guide-card { left: 8px; right: 8px; max-width: none; padding: 10px;
+      .guide-card { left: 8px; right: 84px; max-width: none; padding: 10px; /* right gap keeps the Add FAB visible/tappable */
         bottom: calc(132px + env(safe-area-inset-bottom, 0px)); }
       .guide-mascot { width: 52px; height: 52px; }
       .guide-text { font-size: 14px; }

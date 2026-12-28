@@ -18,10 +18,25 @@ export function setViewHandler(fn: ViewHandler): void {
   viewHandler = fn;
 }
 
+/** Shape check: a wrong URL answering JSON 200 must not store a broken
+ *  session that crashes connect() on every launch (audit final). */
+export function isValidStoredSession(v: unknown): v is StoredSession {
+  if (!v || typeof v !== "object") return false;
+  const s = v as Record<string, unknown>;
+  return ["sessionId", "appToken", "agentToken", "mcpUrl", "wsUrl", "documentUrl", "baseUrl"]
+    .every((k) => typeof s[k] === "string" && (s[k] as string).length > 0);
+}
+
 export function loadStoredSession(): StoredSession | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as StoredSession) : null;
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidStoredSession(parsed)) {
+      storeSession(null); // forget the broken copy instead of crashing forever
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -50,14 +65,21 @@ async function fetchTimeout(url: string, init: RequestInit = {}, ms = 15_000): P
   }
 }
 
-export async function createSession(baseUrl: string): Promise<StoredSession> {
+export async function createSession(baseUrl: string, mintSecret = ""): Promise<StoredSession> {
   const base = baseUrl.trim().replace(/\/+$/, "");
   // Android blocks cleartext; only allow http for local development servers.
   if (!/^https:\/\//.test(base) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(base)) {
     throw new Error("Server URL must start with https://");
   }
-  const res = await fetchTimeout(`${base}/api/sessions`, { method: "POST" });
-  if (!res.ok) throw new Error(res.status === 429 ? "Too many sessions, try again later" : `Server returned ${res.status} — check that this is your Facet MCP server URL`);
+  const res = await fetchTimeout(`${base}/api/sessions`, {
+    method: "POST",
+    headers: mintSecret ? { "X-Facet-Mint-Secret": mintSecret } : undefined,
+  });
+  if (!res.ok) throw new Error(
+    res.status === 429 ? "Too many sessions, try again later"
+    : res.status === 401 ? "This server needs its owner secret — check the secret field below"
+    : `Server returned ${res.status} — check that this is your Facet MCP server URL`,
+  );
   let data: CreateSessionResponse;
   try {
     data = (await res.json()) as CreateSessionResponse;
@@ -65,6 +87,9 @@ export async function createSession(baseUrl: string): Promise<StoredSession> {
     throw new Error("That URL did not answer like a Facet MCP server — check the URL");
   }
   const session = { ...data, baseUrl: base };
+  if (!isValidStoredSession(session)) {
+    throw new Error("That URL did not answer like a Facet MCP server — check the URL");
+  }
   storeSession(session);
   return session;
 }
@@ -98,9 +123,10 @@ export class SyncClient {
   private localDirty = false;
   private offlineToastShown = false;
 
+  private offDragEnd: () => void;
   constructor(readonly session: StoredSession) {
-    onDragEnd(() => {
-      if (!this.deferredDownload) return;
+    this.offDragEnd = onDragEnd(() => {
+      if (this.stopped || !this.deferredDownload) return;
       this.deferredDownload = false;
       void this.download();
     });
@@ -118,6 +144,8 @@ export class SyncClient {
 
   stop(): void {
     this.stopped = true;
+    this.offDragEnd();
+    this.deferredDownload = false;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.ws?.close(1000, "client closed");
@@ -212,6 +240,7 @@ export class SyncClient {
   private async onMessage(msg: ServerMessage): Promise<void> {
     switch (msg.t) {
       case "welcome": {
+        app.transientPose = false; // reconnect: no preview is running anymore
         this.retry = 0;
         this.setStatus("online");
         this.pingTimer = setInterval(() => this.ws?.send(JSON.stringify({ t: "ping" })), 25000);
@@ -235,6 +264,7 @@ export class SyncClient {
           await this.download();
           return;
         }
+        if (prevRev > 0 && msg.rev === prevRev) return; // plain reconnect, no divergence, no dialog
         this.knownRev = msg.rev;
         if (msg.hasDocument && msg.rev > 0) {
           if (!localHasContent) await this.download();
@@ -255,6 +285,21 @@ export class SyncClient {
         }
         if (msg.id && this.pending.delete(msg.id)) {
           this.knownRev = msg.rev;
+          if (msg.persisted === false) {
+            this.localDirty = true;
+            toast("Session storage write failed; your edit is kept on this phone and the server is retrying.", "error");
+          }
+          return;
+        }
+        if (msg.transient) {
+          // Preview pose: apply without touching rev (no persist server-side).
+          const op = msg.op;
+          if (op.kind === "cmd" && op.cmd.type === "anim.setTime") {
+            app.transientPose = op.cmd.time !== 0;
+            if (!app.doc.execute(op.cmd).ok) await this.download();
+          }
+          validateSelection();
+          emit();
           return;
         }
         // Never apply a remote op over a live gesture's dirty mesh/layer :
@@ -291,7 +336,7 @@ export class SyncClient {
         // "invalid" too: a command the server schema rejects (e.g. an older
         // Worker) was already applied locally, so resync from the server
         // instead of silently diverging until the next download.
-        if (msg.code === "rejected" || msg.code === "invalid") await this.download();
+        if (msg.code === "rejected" || msg.code === "invalid" || msg.code === "rate") await this.download();
         return;
       case "pong":
         return;
@@ -332,6 +377,7 @@ export class SyncClient {
   }
 
   async uploadDocument(expectedRev: number = this.knownRev): Promise<void> {
+    const pendingAtStart = new Set(this.pending);
     if (this.choicePaused) {
       // Paused on the scene choice: a whole-document change (Open/New)
       // must not overwrite the session scene before the user decides.
@@ -354,9 +400,17 @@ export class SyncClient {
         return;
       }
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
-      this.knownRev = ((await res.json()) as { rev: number }).rev;
-      app.doc.resetHistory(); // DO clears its undo stack on PUT; keep parity 
-      this.pending.clear();
+      const ack = (await res.json()) as { rev: number; persisted?: boolean };
+      this.knownRev = ack.rev;
+      app.doc.resetHistory(); // DO clears its undo stack on PUT; keep parity
+      for (const id of pendingAtStart) this.pending.delete(id); // ops sent mid-PUT stay pending
+      if (ack.persisted !== false) this.localDirty = false;
+      if (ack.persisted === false) {
+        // Server holds the scene in memory only: stay dirty so reconnect
+        // asks instead of silently downloading an older stored scene.
+        this.localDirty = true;
+        toast("Session storage write failed; your scene is kept on this phone and the server is retrying.", "error");
+      }
     } catch (e) {
       // A failed upload diverges phone and session: mark it dirty so the
       // reconnect choice appears instead of a later download silently
@@ -374,6 +428,7 @@ export class SyncClient {
   private async askSceneChoice(rev: number, offline: boolean): Promise<void> {
     if (this.askingChoice) return;
     this.askingChoice = true;
+    this.choicePaused = true; // agent ops must not land while the user decides
     try {
       const choice = await choiceDialog({
         title: offline ? "You edited while offline" : "Session scene",
@@ -435,6 +490,7 @@ export class SyncClient {
   }
 
   private async downloadOnce(backupWanted: boolean): Promise<void> {
+    const pendingAtStart = new Set(this.pending);
     try {
       const startVersion = app.doc.version;
       const res = await fetchTimeout(this.session.documentUrl, { headers: this.auth() }, 30_000);
@@ -471,7 +527,7 @@ export class SyncClient {
       if (hadUndo) toast(backedUp ? "Scene replaced from the session — Undo history was cleared. Previous scene: Menu → Restore previous scene." : "Scene replaced from the session — Undo history was cleared.");
       app.doc.resetHistory(); // stale undo closures must not apply to the new doc
       this.knownRev = rev;
-      this.pending.clear();
+      for (const id of pendingAtStart) this.pending.delete(id);
       if (backupWanted) {
         select(null);
         resetTransientState(true);

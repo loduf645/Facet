@@ -34,6 +34,23 @@ dengan cara lain lalu jalankan `pnpm exec wrangler secret put
 SESSION_SECRET` dan tempel nilainya. Secret ini tidak pernah masuk
 repo; menggantinya membatalkan semua sesi aktif.
 
+Opsional tapi disarankan — secret pemilik untuk pembuatan sesi:
+
+Buat nilainya dulu dan simpan salinannya (secret Cloudflare tidak bisa
+dibaca kembali, dan aplikasi harus mengisi nilai yang sama persis):
+
+```bash
+openssl rand -hex 32        # salin hasilnya
+pnpm exec wrangler secret put MINT_SECRET   # tempel nilai yang sama
+```
+
+Bila diset, aplikasi harus mengisi nilai yang sama di kolom
+**Server secret** (menu AI agent) sebelum bisa membuat sesi. Tanpa
+secret ini, siapa pun yang tahu URL Worker-mu bisa membuat sesi dan
+memakai kuota gratis Cloudflare-mu (dibatasi 20 sesi/IP/jam dan 500
+sesi/hari per Worker, tapi tetap kuotamu). Perlakukan URL Worker
+sebagai semi-rahasia: jangan tampilkan di screenshot/stream.
+
 ## 4. Deploy
 
 ```bash
@@ -64,7 +81,7 @@ claude mcp add --transport http facet https://facet-mcp.<akunmu>.workers.dev/mcp
 - Token hanya diterima lewat header `Authorization: Bearer`; jangan
   bagikan token sesi ke orang lain.
 - Batas bawaan: 150 `tools/call`/menit per sesi, 20 sesi baru/IP/jam,
-  sesi nganggur 3 hari dihapus otomatis.
+  maks 500 sesi baru/hari per Worker, sesi nganggur 3 hari dihapus otomatis.
 - Deploy ulang setelah update kode: `pnpm exec wrangler deploy` lagi
   dari `workers/mcp`.
 - Detail tool dan keamanan: [`MCP.md`](MCP.md).

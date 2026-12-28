@@ -3,7 +3,7 @@ import { activeClip, commitTime, createClip, deleteKeyAtPlayhead, keySelected, p
 import type { Command } from "@facet/protocol";
 import { app, edgeKeyOf, emit, onChange, onPose, redo, run, runBatch, select, selectedIds, selectedObject, setToastHandler, toast, undo, type Mode, type SculptKind, documentReplaced } from "./state";
 import { createSession, loadStoredSession, SyncClient } from "./sync";
-import { backupOrConfirm, DeliverCancelled, deliverFiles, importModel, listSavedProjects, openProject, openSavedProject, project, readPrevAutosave, restorePrevScene, saveProject, setProjectName, shareProject } from "./files";
+import { APP_VERSION, autosaveState, backupOrConfirm, resetAutosaveState, DeliverCancelled, deliverFiles, importModel, listSavedProjects, openProject, openSavedProject, project, readPrevAutosave, restorePrevScene, saveProject, setProjectName, shareProject } from "./files";
 import { applyBaseColor, ensurePaintTarget, sculptRadius } from "./tools";
 import { createSliderGesture, type Viewport } from "./viewport";
 import { icon, type IconName } from "./icons";
@@ -57,7 +57,7 @@ function ico(glyph: string, size = 20): HTMLElement {
   else span.textContent = glyph;
   return span;
 }
-function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: boolean; disabled?: boolean; icon?: string; iconName?: IconName; danger?: boolean; className?: string } = {}): HTMLButtonElement {
+function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: boolean; disabled?: boolean; icon?: string; iconName?: IconName; danger?: boolean; className?: string; sub?: string } = {}): HTMLButtonElement {
   return h(
     "button",
     {
@@ -70,6 +70,7 @@ function btn(label: string, onclick: (ev?: Event) => void, opts: { active?: bool
     },
     opts.iconName ? h("span", { class: "ico" }, icon(opts.iconName, 22)) : opts.icon ? ico(opts.icon) : null,
     h("span", { text: label }),
+    opts.sub ? h("span", { class: "btn-sub", text: opts.sub }) : null,
   );
 }
 
@@ -337,6 +338,23 @@ function addSheet(): void {
       { label: "Crystal · ~24 tris", icon: "⬡", cmd: { type: "object.add", primitive: "crystal", radius: 0.3, height: 1, segments: 6 } },
     ];
     body.append(
+      btn("Starter scene · floor + cube", () => {
+        // Same spiral offset as primitives: in a non-empty scene the pair
+        // must not spawn inside whatever already sits at the origin.
+        const n = app.doc.objects.size;
+        const angle = n * 2.4;
+        const radius = n === 0 ? 0 : Math.min(2.2 + 0.35 * n, 4.5);
+        const cx = Math.cos(angle) * radius, cz = Math.sin(angle) * radius;
+        const res = runBatch([
+          { type: "object.add", primitive: "plane", size: 4, subdivisions: 4, position: [cx, 0, cz], name: "Floor" },
+          { type: "object.add", primitive: "cube", size: 1, position: [cx, 0.5, cz], name: "Cube" },
+        ]);
+        if (!res.ok) return;
+        select((res.results[1] as { id: string }).id);
+        viewportRef?.frame(1.15, true);
+        toast("Starter scene added");
+        close();
+      }, { icon: "▦" }),
       h(
         "div",
         { class: "grid" },
@@ -675,7 +693,7 @@ function deformSheet(): void {
     const pick = <T extends string>(label: string, current: () => T, options: [T, string][], set: (v: T) => void) => {
       const b = h("button", { class: "picker-btn", "aria-haspopup": "dialog", text: `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾` });
       b.addEventListener("click", async () => {
-        const v = await choiceDialog({ title: label, choices: options.map(([id, l]) => ({ id, label: l })) });
+        const v = await choiceDialog({ title: label, activeId: current(), choices: options.map(([id, l]) => ({ id, label: l })) });
         if (v) {
           set(v as T);
           b.textContent = `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾`;
@@ -924,6 +942,14 @@ function syncSheet(): void {
         }
       })();
       const url = h("input", { type: "url", "aria-label": "Server URL", placeholder: "https://facet-mcp.your-name.workers.dev", value: saved, autocapitalize: "off", spellcheck: false });
+      const savedSecret = (() => {
+        try {
+          return localStorage.getItem("facet.mintSecret") ?? "";
+        } catch {
+          return "";
+        }
+      })();
+      const mintSecret = h("input", { type: "password", "aria-label": "Server secret (optional)", placeholder: "Only if you set MINT_SECRET on your server", value: savedSecret, autocapitalize: "off", spellcheck: false });
       body.append(
         h("p", { class: "muted", text: "Start a shared session on your own Facet MCP server (Cloudflare Worker). An AI client connected to it can see and edit this scene live. Facet has no central server, so this one is yours and free." }),
         h("a", {
@@ -934,6 +960,7 @@ function syncSheet(): void {
           text: "No server yet? Create one free (needs a computer, ~5 min)",
         }),
         h("label", { class: "col" }, h("span", { text: "Server URL" }), url),
+        h("label", { class: "col" }, h("span", { text: "Server secret (optional)" }), mintSecret),
         btn("Start session", async (ev) => {
           const b = ev?.currentTarget as HTMLButtonElement | undefined;
           if (b?.disabled) return;
@@ -941,10 +968,11 @@ function syncSheet(): void {
           try {
             try {
               localStorage.setItem("facet.server", url.value);
+              localStorage.setItem("facet.mintSecret", mintSecret.value);
             } catch {
               /* ignore */
             }
-            const s = await createSession(url.value);
+            const s = await createSession(url.value, mintSecret.value.trim());
             app.sync = new SyncClient(s);
             app.sync.start();
             close();
@@ -1038,10 +1066,19 @@ function openProjectSheet(): void {
 
 function objectsSheet(): void {
   openSheet("Objects", (body, close) => {
+    let query = "";
+    const listBox = h("div", { class: "objects-list" });
+    let searchEl: HTMLInputElement | null = null;
     const render = () => {
-      const objs = [...app.doc.objects.values()];
+      const all = [...app.doc.objects.values()];
+      if (searchEl) searchEl.style.display = all.length > 8 || query ? "" : "none";
+      const objs = query ? all.filter((o) => o.name.toLowerCase().includes(query)) : all;
+      if (all.length === 0) {
+        listBox.replaceChildren(h("p", { class: "muted", text: "No objects yet. Tap ＋ to add a shape." }));
+        return;
+      }
       if (objs.length === 0) {
-        body.replaceChildren(h("p", { class: "muted", text: "No objects yet. Tap ＋ to add a shape." }));
+        listBox.replaceChildren(h("p", { class: "muted", text: `No objects match "${query}".` }));
         return;
       }
       const rows = objs.map((o) => {
@@ -1128,11 +1165,21 @@ function objectsSheet(): void {
           }),
         );
       });
-      body.replaceChildren(
+      listBox.replaceChildren(
         h("p", { class: "muted small", text: "Tap a name to select it. Tick two objects to combine them with Boolean. Hidden objects do not export. Locked objects cannot be edited until unlocked." }),
         ...rows,
       );
     };
+    {
+      const search = h("input", {
+        class: "objects-search", type: "search", placeholder: "Search objects…",
+        "aria-label": "Search objects",
+      }) as HTMLInputElement;
+      search.addEventListener("input", () => { query = search.value.trim().toLowerCase(); render(); });
+      searchEl = search;
+      body.append(search);
+    }
+    body.append(listBox);
     render();
   });
 }
@@ -1147,6 +1194,7 @@ function menuSheet(): void {
           if (app.doc.objects.size > 0 && !(await confirmDialog({ title: "New project", body: "Start over with an empty scene? The current scene is kept as a backup (Menu → Restore previous scene).", confirmLabel: "Start new", danger: true }))) return;
           if (!(await backupOrConfirm())) return;
           app.doc.clear();
+          resetAutosaveState();
           setProjectName("Untitled");
           select(null);
           documentReplaced();
@@ -1169,7 +1217,8 @@ function menuSheet(): void {
       );
     body.append(
       list,
-      h("p", { class: "muted small", text: "Facet · mesh, texture and sculpt engines · exports OBJ, glTF/GLB, STL, Roblox .rbxm" }),
+      h("p", { class: "muted small", text: `Facet ${APP_VERSION} · free & open source · exports OBJ, glTF/GLB, STL, Roblox .rbxm` }),
+      h("p", { class: "muted small" }, h("a", { class: "privacy-link", href: "https://loduf645.github.io/Facet/PRIVACY", target: "_blank", rel: "noreferrer", text: "Privacy policy" })),
     );
     void readPrevAutosave().then((prev) => {
       if (prev) list.append(item("Restore previous scene", restorePrevScene, "⟳"));
@@ -1192,7 +1241,7 @@ type Axis = "x" | "y" | "z";
 function choiceRow<T extends string>(label: string, options: [T, string][], current: () => T, set: (v: T) => void): HTMLButtonElement {
   const b = h("button", { class: "picker-btn", "aria-haspopup": "dialog", text: `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾` });
   b.addEventListener("click", async () => {
-    const v = await choiceDialog({ title: label, choices: options.map(([id, l]) => ({ id, label: l })) });
+    const v = await choiceDialog({ title: label, activeId: current(), choices: options.map(([id, l]) => ({ id, label: l })) });
     if (v) {
       set(v as T);
       b.textContent = `${label}: ${options.find((o) => o[0] === current())?.[1]} ▾`;
@@ -1383,18 +1432,44 @@ function renderStrip(vp: Viewport): void {
   const items: HTMLElement[] = [];
   const need = !obj;
 
+  if (app.mode === "object" && app.doc.objects.size === 0) {
+    // Empty scene (1.3.0): three real next steps instead of a dock of
+    // dead tools — the other modes already did this, Object did not.
+    items.push(
+      h("span", { class: "muted", text: "Nothing here yet." }),
+      btn("Add a shape", addSheet, { icon: "＋" }),
+      btn("Import model…", () => void importModel(), { icon: "⬇" }),
+      btn("Open project…", openProjectSheet, { icon: "📂" }),
+      btn(`Snap step: ${app.snap.step} m`, async () => {
+        const v = await choiceDialog({ title: "Snap step", activeId: String(app.snap.step), choices: ["0.1", "0.25", "0.5", "1"].map((n) => ({ id: n, label: `${n} m` })) });
+        if (!v) return;
+        app.snap.step = Number(v);
+        try { localStorage.setItem("facet.snapStep", v); } catch { /* ignore */ }
+        emit();
+      }, { icon: "▦" }),
+    );
+    strip.append(...items);
+    strip.scrollLeft = scrollLeft;
+    return;
+  }
   if (app.mode === "object") {
     const dock: DockItem[] = [
-      { label: "Move", icon: "move", active: app.moveTool, disabled: need, onTap: () => ((app.moveTool = !app.moveTool), emit()) },
-      { label: app.moveAxis === "free" ? "Axis: free" : `Axis: ${app.moveAxis.toUpperCase()}`, icon: "move", active: app.moveAxis !== "free", disabled: need || !app.moveTool, onTap: () => {
-        const order = ["free", "x", "y", "z"] as const;
-        app.moveAxis = order[(order.indexOf(app.moveAxis) + 1) % order.length];
+      { label: "Move", icon: "move", active: app.moveTool && !need, disabled: need, onTap: () => ((app.moveTool = !app.moveTool), emit()) },
+      { label: app.moveAxis === "free" ? "Axis: free" : `Axis: ${app.moveAxis.toUpperCase()}`, icon: "move", active: app.moveAxis !== "free", disabled: need || !app.moveTool, onTap: async () => {
+        const v = await choiceDialog({ title: "Move axis", activeId: app.moveAxis, choices: [
+          { id: "free", label: "Free (any direction)" },
+          { id: "x", label: "X only (left ↔ right)" },
+          { id: "y", label: "Y only (up ↕ down)" },
+          { id: "z", label: "Z only (front ↔ back)" },
+        ] });
+        if (!v) return;
+        app.moveAxis = v as typeof app.moveAxis;
         toast(app.moveAxis === "free" ? "Move axis: free" : `Move axis locked to ${app.moveAxis.toUpperCase()}`);
         emit();
       } },
-      { label: "Snap 0.25", icon: "frame", active: app.snap.on, disabled: need || !app.moveTool, onTap: () => {
+      { label: `Snap ${app.snap.step}`, icon: "frame", active: app.snap.on, disabled: need || !app.moveTool, onTap: () => {
         app.snap.on = !app.snap.on;
-        toast(app.snap.on ? "Grid snap on (0.25 m)" : "Grid snap off");
+        toast(app.snap.on ? `Grid snap on (${app.snap.step} m)` : "Grid snap off");
         emit();
       } },
       { label: "Transform", icon: "transform", disabled: need, onTap: transformSheet },
@@ -1406,7 +1481,7 @@ function renderStrip(vp: Viewport): void {
         const name = await promptDialog({ title: "Group name", value: "Group", maxLength: 120 });
         if (name?.trim() && run({ type: "group.create", name: name.trim().slice(0, 120), objectIds: selectedIds() }).ok) toast(`Group "${name.trim()}" created`);
       } } satisfies DockItem] : []),
-      { label: selectedIds().length > 1 ? `Delete (${selectedIds().length})` : "Delete", icon: "trash", disabled: need, danger: true, onTap: () => {
+      { label: selectedIds().length > 1 ? `Delete (${selectedIds().length})` : "Delete", icon: "trash", disabled: need, danger: !need, onTap: () => {
         if (!obj) return;
         const ids = selectedIds();
         const label = ids.length > 1 ? `${ids.length} objects` : `"${obj.name}"`;
@@ -1425,6 +1500,15 @@ function renderStrip(vp: Viewport): void {
       } },
     ];
     const overflow: DockItem[] = [
+      { label: `Snap step: ${app.snap.step} m`, icon: "frame", group: "Selection", sub: "grid size for Snap", onTap: async () => {
+        const v = await choiceDialog({ title: "Snap step", activeId: String(app.snap.step), choices: ["0.1", "0.25", "0.5", "1"].map((n) => ({ id: n, label: `${n} m` })) });
+        if (!v) return;
+        app.snap.step = Number(v);
+        try { localStorage.setItem("facet.snapStep", v); } catch { /* ignore */ }
+        toast(app.snap.on ? `Grid snap step ${app.snap.step} m` : `Snap step set to ${app.snap.step} m (snap is off)`);
+        emit();
+      } },
+      { label: "Frame all", icon: "frame", group: "Selection", sub: "fit whole scene", onTap: () => vp.frame(1.15, true) },
       { label: app.multiSelectMode ? "Select multiple: ON" : "Select multiple", icon: "select-multi", group: "Selection", active: app.multiSelectMode, onTap: () => { app.multiSelectMode = !app.multiSelectMode; if (!app.multiSelectMode) app.multiSelected = new Set(); emit(); } },
       { label: "Groups…", icon: "group", group: "Selection", onTap: groupsSheet },
       { label: selectedIds().length === 2 ? "Boolean" : "Boolean (pick 2 objects)", icon: "boolean", group: "Selection", disabled: selectedIds().length !== 2, onTap: booleanSheet },
@@ -1441,13 +1525,13 @@ function renderStrip(vp: Viewport): void {
       { label: "Center origin", icon: "origin", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "center" }) },
       { label: "Origin to bottom", icon: "origin-bottom", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.setOrigin", id: obj.id, origin: "bottom" }) },
       { label: "Apply transform", icon: "transform", group: "Origin & transform", disabled: need, onTap: () => obj && run({ type: "object.applyTransform", id: obj.id }) },
-      { label: "Repair mesh", icon: "repair", group: "Mesh", disabled: need, onTap: repairObject },
-      { label: "Weld points…", icon: "weld", group: "Mesh", disabled: need, onTap: weldSheet },
-      { label: "Decimate…", icon: "decimate", group: "Mesh", disabled: need, onTap: decimateSheet },
+      { label: "Repair mesh", icon: "repair", group: "Mesh", sub: "fix holes & bad faces", disabled: need, onTap: repairObject },
+      { label: "Weld points…", icon: "weld", group: "Mesh", sub: "merge close points", disabled: need, onTap: weldSheet },
+      { label: "Decimate…", icon: "decimate", group: "Mesh", sub: "reduce triangles", disabled: need, onTap: decimateSheet },
       { label: "Deform…", icon: "deform", group: "Mesh", disabled: need, onTap: deformSheet },
       { label: "Smooth", icon: "smooth", group: "Mesh", disabled: need, onTap: () => obj && void guardLargeMesh(obj, "Smooth", () => run({ type: "mesh.subdivide", id: obj.id, smooth: true }), triangleCount(obj.mesh.faces) * 4) },
-      { label: "Unwrap UVs", icon: "unwrap", group: "UV", disabled: need, onTap: unwrapSheet },
-      { label: "Pack UVs", icon: "pack", group: "UV", disabled: need, onTap: packObjectUVs },
+      { label: "Unwrap UVs", icon: "unwrap", group: "UV", sub: "prepare for painting", disabled: need, onTap: unwrapSheet },
+      { label: "Pack UVs", icon: "pack", group: "UV", sub: "tidy texture layout", disabled: need, onTap: packObjectUVs },
     ];
     renderDock(strip, dock, overflow, (n, sz) => icon(n, sz), (more) =>
       openSheet("More tools", (body, close) => {
@@ -1467,6 +1551,7 @@ function renderStrip(vp: Viewport): void {
                   active: m.active,
                   disabled: m.disabled,
                   danger: m.danger,
+                  sub: m.sub,
                   className: "menu-tile",
                 }),
               ),
@@ -1521,6 +1606,7 @@ function renderStrip(vp: Viewport): void {
         btn("Weld close points", weldSheet, { disabled: need }),
         btn("Select all", () => {
           if (!obj) return;
+          if (obj.mesh.vertexCount > 250_000) return void toast("Too many points to select all at once — use Box select on a smaller area", "error");
           app.selectedVertices = new Set(obj.mesh.positions.map((_, i) => i));
           emit();
         }, { icon: "▣", disabled: need }),
@@ -1536,6 +1622,7 @@ function renderStrip(vp: Viewport): void {
         }, { icon: "◱", disabled: need || m === 0 }),
         btn("Select all", () => {
           if (!obj) return;
+          if (obj.mesh.faces.length > 250_000) return void toast("Too many edges to select all at once — use Box select on a smaller area", "error");
           const all = new Set<string>();
           for (const face of obj.mesh.faces) for (let i = 0; i < face.length; i++) all.add(edgeKeyOf(face[i], face[(i + 1) % face.length]));
           app.selectedEdges = all;
@@ -1564,7 +1651,7 @@ function renderStrip(vp: Viewport): void {
         }
       }, { icon: "✂", disabled: need || n === 0, danger: true }),
       btn("Flip", () => obj && run({ type: "mesh.flipNormals", id: obj.id, faces }), { icon: "⇄", disabled: need }),
-      btn("Select all", () => obj && ((app.selectedFaces = new Set(obj.mesh.faces.map((_, i) => i))), emit()), { icon: "▣", disabled: need }),
+      btn("Select all", () => { if (!obj) return; if (obj.mesh.faces.length > 250_000) return void toast("Too many faces to select all at once — use Box select on a smaller area", "error"); app.selectedFaces = new Set(obj.mesh.faces.map((_, i) => i)); emit(); }, { icon: "▣", disabled: need }),
       btn("Clear", () => ((app.selectedFaces = new Set()), emit()), { icon: "☐", disabled: n === 0 }),
       h("div", { class: "strip-slider" }, slider("Amount", app.amount, 0.02, 1, 0.01, (v) => (app.amount = v), undefined, true, undefined, "Extrude and inset amount")),
     );
@@ -1643,7 +1730,7 @@ function renderTimeline(strip: HTMLElement): void {
 
   const clips = [...app.doc.clips.values()];
   const select_ = h("button", { class: "picker-btn clip-picker", "aria-haspopup": "dialog", "aria-label": "Clip", text: `${clip.name} ▾`, onclick: async () => {
-    const v = await choiceDialog({ title: "Clip", choices: clips.map((c) => ({ id: c.id, label: c.name })) });
+    const v = await choiceDialog({ title: "Clip", activeId: clip.id, choices: clips.map((c) => ({ id: c.id, label: c.name })) });
     if (!v) return;
     app.anim.clipId = v;
     app.anim.time = 0;
@@ -1752,11 +1839,18 @@ export function initUi(vp: Viewport): void {
 
   const renderTop = () => {
     top.replaceChildren(
-      h("button", { class: "icon-btn", "aria-label": "Menu", onclick: menuSheet }, icon("menu", 22)),
-      h("div", { class: "title", text: project.name }),
+      h("button", { class: "icon-btn", "aria-label": "Menu", title: "Menu", onclick: menuSheet }, icon("menu", 22)),
+      h("div", { class: "title-block" },
+        h("div", { class: "title", text: project.name }),
+        autosaveState.at && autosaveState.project === project.name
+          ? h("div", { class: `autosave-status${autosaveState.ok ? "" : " bad"}`, text: autosaveState.ok
+              ? `Autosaved ${new Date(autosaveState.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+              : "Autosave failed" })
+          : null,
+      ),
       h("button", { class: "icon-btn", "aria-label": "Undo", disabled: !app.doc.canUndo, onclick: undo }, icon("undo", 22)),
       h("button", { class: "icon-btn", "aria-label": "Redo", disabled: !app.doc.canRedo, onclick: redo }, icon("redo", 22)),
-      h("button", { class: `icon-btn sync ${app.sync?.status ?? "none"}`, "aria-label": "AI agent session", onclick: syncSheet }, icon("sparkle", 22)),
+      h("button", { class: `icon-btn sync ${app.sync?.status ?? "none"}`, "aria-label": "AI agent session", title: "AI agent (MCP)", onclick: syncSheet }, icon("sparkle", 22)),
     );
   };
 
@@ -1815,12 +1909,12 @@ export function initUi(vp: Viewport): void {
     // Recreating identical DOM on every emit leaves ghost/double text
     // on Android WebView (old layer under new at a sub-pixel offset).
     const clip = activeClip();
-    const topSig = signature([project.name, app.doc.canUndo, app.doc.canRedo, app.sync?.status ?? "none"]);
+    const topSig = signature([project.name, app.doc.canUndo, app.doc.canRedo, app.sync?.status ?? "none", autosaveState.at, autosaveState.ok]);
     const tabsSig = signature([app.mode]);
     const stripSig = signature([
       app.mode, app.selectedObject, app.doc.objects.size, app.doc.version,
       app.selectedFaces.size, app.selectKind, app.selectedEdges.size, app.selectedVertices.size, app.vertexAxis, app.proportional.on, app.moveTool, app.moveAxis, app.snap.on, app.loopCutTool, app.boxSelect, app.amount,
-      app.multiSelectMode, [...app.multiSelected].join(","), app.doc.groups.size,
+      app.multiSelectMode, [...app.multiSelected].join(","), app.doc.groups.size, app.snap.step,
       app.sculpt, app.paint, app.anim.playing, app.anim.autoKey, app.anim.clipId,
       Math.round(app.anim.time * 1000), clip?.name, clip?.duration, clip?.fps,
       selectedObject()?.name,

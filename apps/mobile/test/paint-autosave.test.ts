@@ -8,6 +8,7 @@ import {
   loadProjectName,
   project,
   readAutosave,
+  readAutosaveState,
   readPrevAutosave,
   setProjectName,
   writeAutosave,
@@ -116,6 +117,17 @@ describe("autosave slots", () => {
     const newestSlot = store.get("facet.autosaveSlot");
     store.set(`facet.${newestSlot}`, "{torn");
     await expect(readAutosave()).resolves.toBe(older);
+  });
+
+  it("damaged autosave is reported, not silently treated as a fresh install", async () => {
+    store.set("facet.autosave.facet", "{torn");
+    store.set("facet.autosave.b.facet", "{also torn");
+    const state = await readAutosaveState();
+    expect(state.text).toBeNull();
+    expect(state.damagedText).toBe("{torn");
+    // Fresh install: no slots at all -> no damage reported.
+    store.clear();
+    await expect(readAutosaveState()).resolves.toEqual({ text: null, damagedText: null });
   });
 
   it("backupCurrentScene parks the scene + name in the previous slot", async () => {

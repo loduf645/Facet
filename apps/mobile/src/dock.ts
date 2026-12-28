@@ -6,6 +6,8 @@ export interface DockItem {
   icon: IconName;
   /** Section heading in the More-tools sheet (overflow items only). */
   group?: string;
+  /** Plain-language subtitle in the More sheet (jargon buster, 1.3.0). */
+  sub?: string;
   active?: boolean;
   disabled?: boolean;
   danger?: boolean;

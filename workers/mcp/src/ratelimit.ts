@@ -14,8 +14,12 @@ export class RateLimiter extends DurableObject<Env> {
       state.count = 0;
     }
     state.count++;
-    await this.ctx.storage.put("w", state);
-    await this.ctx.storage.setAlarm(state.start + windowMs + 1000);
+    // Once over the limit, stop writing: a flood must not burn the
+    // owner's storage-write quota just by being rejected (1.3.0).
+    if (state.count <= limit + 1) {
+      await this.ctx.storage.put("w", state);
+      await this.ctx.storage.setAlarm(state.start + windowMs + 1000);
+    }
     const allowed = state.count <= limit;
     return Response.json({ allowed, retryAfterSeconds: allowed ? 0 : Math.ceil((state.start + windowMs - now) / 1000) });
   }

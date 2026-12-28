@@ -768,11 +768,17 @@ export class Viewport {
   }
 
   /** Frames the whole scene (or the selected object). Margin >1 leaves breathing room. */
-  frame(margin = 1.15): void {
+  frame(margin = 1.15, all = false): void {
     const box = new THREE.Box3();
-    const sel = app.selectedObject ? this.nodes.get(app.selectedObject) : null;
+    const sel = !all && app.selectedObject ? this.nodes.get(app.selectedObject) : null;
     if (sel) box.expandByObject(sel);
-    else for (const n of this.nodes.values()) box.expandByObject(n);
+    else {
+      // Frame all means the visible scene: a hidden object far away must
+      // not shrink everything the user can actually see.
+      let any = false;
+      for (const [id, n] of this.nodes) if (app.doc.objects.get(id)?.visible !== false) { box.expandByObject(n); any = true; }
+      if (!any) for (const n of this.nodes.values()) box.expandByObject(n);
+    }
     if (box.isEmpty()) {
       this.target.set(0, 0.5, 0);
       this.dist = 5;

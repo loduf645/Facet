@@ -1,6 +1,6 @@
 # Kebijakan Privasi Facet
 
-Terakhir diperbarui: 22 Desember 2026
+Terakhir diperbarui: 28 Desember 2026
 
 Facet adalah aplikasi pemodelan 3D untuk Android. Kebijakan ini menjelaskan data apa yang diproses aplikasi dan kapan data meninggalkan perangkatmu.
 
@@ -20,6 +20,8 @@ Saat sesi aktif:
 - Server menyimpan dokumen sesi selama sesi berlangsung agar aplikasi dan AI agent tetap sinkron. Sesi yang tidak aktif selama 3 hari dihapus otomatis; kamu juga dapat mengakhiri sesi kapan saja dari aplikasi, yang menghapus dokumennya dari server.
 - Token sesi disimpan di perangkatmu dan dipakai hanya untuk mengautentikasi sesi tersebut.
 - Alamat IP perangkatmu terlihat oleh server sebagai bagian normal dari koneksi jaringan, dan dipakai untuk pembatasan laju pembuatan sesi.
+- Snapshot yang kamu atau agen simpan selama sesi ikut tersimpan di server dan terhapus saat sesi berakhir.
+- Bila agen mengimpor tekstur dari URL, server mengambil gambar itu dari host pihak ketiga yang ditunjuk agen; host tersebut melihat alamat IP server, bukan perangkatmu.
 
 Bila kamu tidak pernah membuat sesi AI agent, tidak ada data model yang meninggalkan perangkatmu.
 

@@ -207,6 +207,13 @@ export class StrokeSession {
   private lastFace: number | undefined;
   private readonly clipUvs: readonly (readonly (readonly [number, number])[])[] | null;
   private readonly clipCache = new Map<number, ClipPoly>();
+  /** UV-space grid of face indices so a stamp can clip to every face its
+   * circle touches — clipping to just the last/current face shreds paint
+   * on small-faced meshes (sphere), where the brush spans many faces. */
+  private readonly faceGrid: Map<number, number[]> | null;
+  /** Quantized UV vertex -> faces sharing it (island connectivity). */
+  private readonly vertexFaces: Map<string, number[]> | null;
+  private static readonly GRID = 32;
   private carry = 0;
   /** Inclusive dirty rectangle of stamped pixels; null until the first stamp lands. */
   private dirty: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
@@ -223,6 +230,33 @@ export class StrokeSession {
     this.clipUvs = clipUvs ?? null;
     this.original = doc.getLayer(layerId).pixels.slice();
     this.mask = new Float32Array(doc.width * doc.height);
+    if (clipUvs) {
+      this.faceGrid = new Map();
+      const G = StrokeSession.GRID;
+      clipUvs.forEach((uvs, face) => {
+        if (!uvs?.length) return;
+        const us = uvs.map((q) => q[0]);
+        const vs = uvs.map((q) => q[1]);
+        const x0 = Math.max(0, Math.floor(Math.min(...us) * G));
+        const x1 = Math.min(G - 1, Math.floor(Math.max(...us) * G));
+        const y0 = Math.max(0, Math.floor(Math.min(...vs) * G));
+        const y1 = Math.min(G - 1, Math.floor(Math.max(...vs) * G));
+        for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) {
+          const key = gy * G + gx;
+          const cell = this.faceGrid!.get(key);
+          if (cell) cell.push(face); else this.faceGrid!.set(key, [face]);
+        }
+      });
+      this.vertexFaces = new Map();
+      clipUvs.forEach((uvs, face) => {
+        for (const [u, v] of uvs ?? []) {
+          const key = `${Math.round(u * 10000)},${Math.round(v * 10000)}`;
+          const list = this.vertexFaces!.get(key);
+          if (list) { if (!list.includes(face)) list.push(face); }
+          else this.vertexFaces!.set(key, [face]);
+        }
+      });
+    } else { this.faceGrid = null; this.vertexFaces = null; }
   }
 
   addPoint(p: StrokePoint): void {
@@ -232,7 +266,7 @@ export class StrokeSession {
     const pressure = Math.min(1, Math.max(0, p.pressure ?? 1));
     const step = Math.max(1, this.brush.size * this.brush.spacing);
     if (!this.last || p.break) {
-      this.stamp(x, y, pressure, this.clipPolys([p.face]));
+      this.stamp(x, y, pressure, this.clipAround(x, y, [p.face]));
       this.last = { x, y };
       this.lastFace = p.face;
       this.carry = 0;
@@ -240,20 +274,58 @@ export class StrokeSession {
     }
     // Interpolated dabs may sit on either side of a shared edge: clip to
     // the union of both faces so coverage along the edge stays whole.
-    const clip = this.clipPolys([this.lastFace, p.face]);
     const dx = x - this.last.x;
     const dy = y - this.last.y;
     const dist = Math.hypot(dx, dy);
     if (dist > 0) {
       let d = step - this.carry;
       while (d <= dist) {
-        this.stamp(this.last.x + (dx * d) / dist, this.last.y + (dy * d) / dist, pressure, clip);
+        const sx = this.last.x + (dx * d) / dist;
+        const sy = this.last.y + (dy * d) / dist;
+        this.stamp(sx, sy, pressure, this.clipAround(sx, sy, [this.lastFace, p.face]));
         d += step;
       }
       this.carry = dist - (d - step);
     }
     this.last = { x, y };
     this.lastFace = p.face;
+  }
+
+  /** Clip polygons for every face the brush circle at (x,y) can touch. */
+  private clipAround(x: number, y: number, seed: (number | undefined)[]): ClipPoly[] | null {
+    if (!this.clipUvs) return null;
+    const seeds = seed.filter((f): f is number => f !== undefined);
+    if (!seeds.length) return null; // raw UV painting stays unclipped
+    const faces = new Set<number>(seeds);
+    if (this.faceGrid && this.vertexFaces) {
+      const G = StrokeSession.GRID;
+      const r = Math.max(0.5, this.brush.size / 2) + 2;
+      const x0 = Math.max(0, Math.floor(((x - r) / this.doc.width) * G));
+      const x1 = Math.min(G - 1, Math.floor(((x + r) / this.doc.width) * G));
+      const y0 = Math.max(0, Math.floor((1 - (y + r) / this.doc.height) * G));
+      const y1 = Math.min(G - 1, Math.floor((1 - (y - r) / this.doc.height) * G));
+      const candidates = new Set<number>();
+      for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) {
+        for (const f of this.faceGrid.get(gy * G + gx) ?? []) candidates.add(f);
+      }
+      // Grow only through faces sharing a UV vertex with a reached face:
+      // the brush may span many small faces of one island (sphere) but
+      // must never bleed across a gutter into a neighbouring island.
+      const queue = [...seeds];
+      while (queue.length) {
+        const face = queue.pop()!;
+        for (const [u, v] of this.clipUvs[face] ?? []) {
+          const key = `${Math.round(u * 10000)},${Math.round(v * 10000)}`;
+          for (const next of this.vertexFaces.get(key) ?? []) {
+            if (candidates.has(next) && !faces.has(next)) {
+              faces.add(next);
+              queue.push(next);
+            }
+          }
+        }
+      }
+    }
+    return this.clipPolys([...faces]);
   }
 
   /** Pixel-space UV polygons for the given faces, or null when unclipped. */

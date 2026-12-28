@@ -27,6 +27,9 @@ export function seek(time: number): void {
   if (!clip) return;
   app.anim.time = Math.min(Math.max(time, 0), clip.duration);
   app.doc.previewPose(clip.id, app.anim.time);
+  // Local preview pose is transient: autosave/save must not capture it
+  // as base transforms (same class closed on the Worker in audit r2).
+  app.transientPose = app.anim.time !== 0;
   emitPose();
 }
 

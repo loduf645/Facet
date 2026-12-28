@@ -168,7 +168,7 @@ const toolForCommand: Record<CommandType, { name: string; title: string; descrip
   "texture.deleteLayer": { name: "facet_texture_delete_layer", title: "Delete texture layer", description: "Delete a texture layer (the last layer cannot be deleted).", destructive: true },
   "texture.moveLayer": { name: "facet_texture_move_layer", title: "Move texture layer", description: "Move a layer in the stack (toIndex 0 = bottom)." },
   "texture.updateLayer": { name: "facet_texture_update_layer", title: "Update texture layer", description: "Rename a layer and/or set visible, opacity (0-1) and blend mode (normal/multiply/screen/add/overlay)." },
-  "texture.importImage": { name: "facet_texture_import_image", title: "Import image as texture", description: "Write base64 RGBA pixels (row 0 = top, size must equal texture) into a layer (default new top layer). Maps via UVs, exports in GLB. One undo." },
+  "texture.importImage": { name: "facet_texture_import_image", title: "Import image as texture", description: "Import an image into a texture layer (default new top layer). Give ONE of: png (base64 PNG, preferred for large textures), url (HTTPS PNG, fetched server-side), or pixels (base64 RGBA, size must equal texture). PNG/URL images are scaled to the texture size. Maps via UVs, exports in GLB. One undo." },
   "texture.adjust": {
     name: "facet_adjust_texture",
     title: "Adjust texture layer",

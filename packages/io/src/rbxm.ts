@@ -421,17 +421,24 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
     }
   }
 
+  const glassy = [...new Set(objects.flatMap((o) => (o.materials ?? []).filter((m) => (m?.transmission ?? 0) > 0).map((m) => m!.name)))];
+  const transmissionWarning = glassy.length
+    ? `WARNING: material(s) ${glassy.map((n) => `"${n.replace(/[\r\n]+/g, " ")}"`).join(", ")} use transmission (glass-like). Roblox has no transmission: set Transparency manually on the imported part(s).\n`
+    : "";
   if (mode === "meshpart" && files.length > 0) {
     files.push({
       name: "README-roblox.txt",
       mime: "text/plain",
       data:
+        transmissionWarning +
         "MeshPart mode: the .rbxm MeshParts have empty MeshId, so Studio shows bounding boxes until you:\n" +
         "1. Upload each .obj via Asset Manager / 3D Importer and note its asset id.\n" +
         "2. Import the .rbxm, select each MeshPart, set MeshId = rbxassetid://<id of the matching .obj>.\n" +
         "3. Do not change Size (it matches InitialSize).\n" +
         "Tip: wedges mode needs no upload but approximates triangles with parts.\n",
     });
+  } else if (transmissionWarning) {
+    files.push({ name: "README-roblox.txt", mime: "text/plain", data: transmissionWarning });
   }
   return [{ name: `${baseName}.rbxm`, mime: "application/octet-stream", data: writeRbxm(instances) }, ...files];
 }

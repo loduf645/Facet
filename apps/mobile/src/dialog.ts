@@ -24,6 +24,8 @@ export interface ChoiceOptions {
   title: string;
   body?: string;
   choices: Choice[];
+  /** Currently active choice: focused first and marked, so Enter is a no-op. */
+  activeId?: string;
 }
 
 export interface PromptOptions {
@@ -136,9 +138,12 @@ export function choiceDialog(opts: ChoiceOptions): Promise<string | null> {
   const { actions, resolve, promise } = mount<string | null>(opts.title, opts.body, null);
   let focusTarget: HTMLButtonElement | null = null;
   for (const choice of opts.choices) {
-    const btn = actionButton(choice.label, choice.kind, () => resolve(choice.id));
+    const active = choice.id === opts.activeId;
+    const btn = actionButton(active ? `${choice.label} ✓` : choice.label, choice.kind, () => resolve(choice.id));
+    if (active) btn.setAttribute("aria-current", "true");
     actions.append(btn);
-    if (!focusTarget && choice.kind !== "danger") focusTarget = btn;
+    if (active) focusTarget = btn;
+    else if (!focusTarget && choice.kind !== "danger") focusTarget = btn;
   }
   (focusTarget ?? actions.querySelector("button"))?.focus();
   return promise;

@@ -4,7 +4,7 @@ import { IDEMPOTENCY_TTL_MS, PROTOCOL_VERSION, clientMessageSchema, type Operati
 import { bearerToken, randomToken, safeEqual, sha256Hex } from "./crypto";
 import { LIMITS, type Env } from "./env";
 import { IdempotencyCache, RateWindow, handleRpc, toolCallWeight, type McpHost, type RpcResponse } from "./mcp";
-import { deleteSnapshot, listSnapshots, readSnapshot, saveSnapshot, type SnapshotStorage } from "./snapshot";
+import { deleteSnapshot, drainSnapshots, listSnapshots, readSnapshot, saveSnapshot, type SnapshotStorage } from "./snapshot";
 
 interface Meta {
   appHash: string;
@@ -31,6 +31,30 @@ const json = (body: unknown, status = 200, headers: HeadersInit = {}) => Respons
 const text = (body: string, status: number, headers: HeadersInit = {}) => new Response(body, { status, headers });
 
 /**
+ * Reads a request body with a hard cap enforced while streaming, so a
+ * lying/absent Content-Length cannot make the Worker buffer up to the
+ * platform's 100 MB body limit before the size check runs. Returns null
+ * when the cap is exceeded.
+ */
+async function readBodyCapped(request: Request, maxChars: number): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let out = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out += decoder.decode(value, { stream: true });
+    if (out.length > maxChars) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+  }
+  out += decoder.decode();
+  return out.length > maxChars ? null : out;
+}
+
+/**
  * One Durable Object per editing session. It owns the authoritative document, the revision
  * counter and the app's WebSockets (hibernation API, so idle sessions cost nothing), and it
  * serves the MCP endpoint — so app edits and agent edits are serialized in one place.
@@ -40,11 +64,22 @@ export class SessionDO extends DurableObject<Env> {
   private doc: FacetDocument | null = null;
   private dirty = false;
   private ended = false;
+  /** Meta snapshot actually in storage; outside writers pin to it whole. */
+  private persistedMeta: Pick<Meta, "rev" | "hasDoc" | "chunks" | "generation" | "docHash"> =
+    { rev: 0, hasDoc: false, chunks: 0 };
+  private get persistedRev(): number { return this.persistedMeta.rev; }
+  /** Base transforms while a transient preview pose is on the live doc. */
+  private transientBase: Map<string, { position: number[]; rotation: number[]; scale: number[] }> | null = null;
+  private restoreInFlight = false;
   private persistChain: Promise<void> = Promise.resolve();
   // Fixed-window MCP tool-call rate limit (in-memory) and idempotency
   // result cache (settled entries persist in DO storage under
   // "idem", so agent retries survive an eviction).
   private rate = new RateWindow(LIMITS.mcpToolCallsPerMinute, LIMITS.mcpRateWindowMs);
+  // App channel + auth failures get their own in-memory windows: the MCP
+  // limit alone left PUT/WS floods free to burn quota (release gate 1.3.0).
+  private appRate = new RateWindow(LIMITS.appOpsPerMinute, 60_000);
+  private authFailRate = new RateWindow(LIMITS.authFailuresPerMinute, 60_000);
   private idempotency = new IdempotencyCache(IDEMPOTENCY_TTL_MS, LIMITS.idempotencyMaxEntries, Date.now, {
     load: () => this.ctx.storage.get("idem"),
     // Flush the document first: a persisted idempotency result must never
@@ -65,6 +100,7 @@ export class SessionDO extends DurableObject<Env> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.meta = (await ctx.storage.get<Meta>("meta")) ?? null;
+      if (this.meta) this.persistedMeta = { rev: this.meta.rev, hasDoc: this.meta.hasDoc, chunks: this.meta.chunks, generation: this.meta.generation, docHash: this.meta.docHash };
       this.oplog = (await ctx.storage.get<OpLogEntry[]>("oplog")) ?? [];
       if (this.meta?.hasDoc && this.meta.chunks > 0) {
         const gen = this.meta.generation;
@@ -99,8 +135,14 @@ export class SessionDO extends DurableObject<Env> {
 
     // everything below is for the app and needs the app token
     const token = bearerToken(request);
-    if (path !== "/ws" && !(await this.isApp(token))) return json({ error: "Unauthorized" }, 401);
-    if (path !== "/ws") this.touch();
+    if (path !== "/ws" && !(await this.isApp(token))) {
+      if (!this.authFailRate.consume(1)) return json({ error: "Too many failed attempts, try again later" }, 429);
+      return json({ error: "Unauthorized" }, 401);
+    }
+    if (path !== "/ws") {
+      this.touch();
+      if (!this.appRate.consume(1)) return json({ error: "Too many requests, slow down" }, 429);
+    }
 
     switch (path) {
       case "/ws":
@@ -161,6 +203,7 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private async putDocument(request: Request): Promise<Response> {
+    if (this.ended) return json({ error: "Session ended" }, 410);
     // Optimistic concurrency : a client that knows the rev it based its document on
     // sends If-Match / X-Facet-Rev; a stale base is rejected instead of silently winning.
     const precondition = request.headers.get("If-Match") ?? request.headers.get("X-Facet-Rev");
@@ -172,9 +215,18 @@ export class SessionDO extends DurableObject<Env> {
       }
     }
     const declared = Number(request.headers.get("Content-Length") ?? 0);
-    if (declared > LIMITS.maxDocumentChars) return json({ error: "Document too large" }, 413);
-    const body = await request.text();
-    if (body.length > LIMITS.maxDocumentChars) return json({ error: "Document too large" }, 413);
+    if (declared > LIMITS.maxDocumentChars * 3) return json({ error: "Document too large" }, 413); // bytes vs chars
+    const body = await readBodyCapped(request, LIMITS.maxDocumentChars);
+    if (body === null) return json({ error: "Document too large" }, 413);
+    if (this.ended || !this.meta) return json({ error: "Session ended" }, 410); // /end raced the body stream
+    // Re-check after the body await (1.3.0): a concurrent edit that landed
+    // while the body streamed in must not be overwritten by this stale write.
+    if (precondition !== null) {
+      const expected = Number(precondition.replace(/^"|"$/g, ""));
+      if (expected !== this.meta!.rev) {
+        return json({ error: "Document changed on the server", rev: this.meta!.rev }, 409, { "X-Facet-Rev": String(this.meta!.rev) });
+      }
+    }
     let next: FacetDocument;
     try {
       next = FacetDocument.fromText(body);
@@ -182,18 +234,36 @@ export class SessionDO extends DurableObject<Env> {
       return json({ error: `Invalid document: ${e instanceof Error ? e.message : String(e)}` }, 400);
     }
     this.doc = next;
+    this.transientBase = null;
     const meta = this.meta!;
     meta.hasDoc = true;
-    meta.rev++;
-    await this.persist();
-    this.broadcast({ t: "reload", rev: meta.rev });
-    return json({ rev: meta.rev });
+    const rev = ++meta.rev;
+    let persisted = true;
+    try {
+      await this.persist();
+    } catch (e) {
+      // Never ack a persist that did not happen (1.3.0): the edit stays in
+      // memory, dirty, with an alarm retry; the client is told plainly.
+      persisted = false;
+      this.markDirty();
+      console.error("putDocument persist failed", e instanceof Error ? e.message : String(e));
+    }
+    this.broadcast({ t: "reload", rev });
+    return persisted
+      ? json({ rev })
+      : json({ rev, persisted: false, warning: "Document accepted in memory but could not be written to storage yet; retrying automatically." }, 202);
+  }
+
+  /** Live meta with document pointers pinned to what storage actually holds. */
+  private pinnedMeta(): Meta {
+    return { ...this.meta!, ...this.persistedMeta };
   }
 
   private async rotateAgentToken(): Promise<Response> {
+    if (this.ended) return json({ error: "Session ended" }, 410);
     const token = randomToken(32);
     this.meta!.agentHash = await sha256Hex(token);
-    await this.ctx.storage.put("meta", this.meta);
+    await this.ctx.storage.put("meta", this.pinnedMeta());
     return json({ agentToken: token });
   }
 
@@ -204,6 +274,7 @@ export class SessionDO extends DurableObject<Env> {
     // + meta back after deleteAll and resurrect the session (audit
     // 1.2.0). Drain the chain first; new persists see ended and no-op.
     await this.persistChain;
+    await drainSnapshots(this.snapshotStorage());
     await this.ctx.storage.deleteAll();
     this.meta = null;
     this.doc = null;
@@ -214,15 +285,19 @@ export class SessionDO extends DurableObject<Env> {
   // ----------------------------------------------------------------------------- operations
 
   /** Applies an operation, bumps the revision and tells every client. */
-  private applyOp(op: Operation, origin: "app" | "agent", clientId?: string): { ok: true; result?: unknown } | { ok: false; error: string } {
+  private async applyOp(op: Operation, origin: "app" | "agent", clientId?: string): Promise<{ ok: true; result?: unknown; persisted: boolean } | { ok: false; error: string }> {
     try {
-      return this.applyOpInner(op, origin, clientId);
+      return await this.applyOpInner(op, origin, clientId);
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
   }
 
-  private applyOpInner(op: Operation, origin: "app" | "agent", clientId?: string): { ok: true; result?: unknown } | { ok: false; error: string } {
+  private async applyOpInner(op: Operation, origin: "app" | "agent", clientId?: string): Promise<{ ok: true; result?: unknown; persisted: boolean } | { ok: false; error: string }> {
+    if (this.ended || !this.meta) return { ok: false, error: "Session ended" };
+    // A real edit ends any running preview first: serializeResting would
+    // otherwise swap the user's edit back out of the stored copy.
+    const endedPreview = this.restoreTransientBase();
     const doc = this.getDoc();
     let result: unknown;
     if (op.kind === "cmd") {
@@ -239,12 +314,83 @@ export class SessionDO extends DurableObject<Env> {
       return { ok: false, error: "Nothing to redo" };
     }
     const meta = this.meta!;
-    meta.rev++;
+    const rev = ++meta.rev;
     meta.hasDoc = true;
-    this.logOp(origin, op.kind === "cmd" ? op.cmd.type : op.kind);
-    this.markDirty();
-    this.broadcast({ t: "applied", rev: meta.rev, op, origin, id: clientId, result });
-    return { ok: true, result };
+    this.logOp(origin, op.kind === "cmd" ? op.cmd.type : op.kind, rev);
+    // Persist before ack/broadcast (1.3.0): an acknowledged edit must
+    // survive DO eviction. On storage failure the edit stays dirty with
+    // an alarm retry and is still broadcast — clients already diverged
+    // from storage either way, and hiding the edit would diverge them
+    // from each other too.
+    let persisted = true;
+    try {
+      await this.persist();
+    } catch (e) {
+      persisted = false;
+      this.markDirty();
+      console.error("applyOp persist failed", e instanceof Error ? e.message : String(e));
+    }
+    // A huge pixels payload must not ride the WebSocket broadcast; the app
+    // reloads the document over HTTP instead.
+    const hugePixels = op.kind === "cmd" && op.cmd.type === "texture.importImage" && (op.cmd.pixels?.length ?? 0) > 2_000_000;
+    if (hugePixels || endedPreview) this.broadcast({ t: "reload", rev });
+    else this.broadcast({ t: "applied", rev, op, origin, id: clientId, result, persisted });
+    return { ok: true, result, persisted };
+  }
+
+  /** Pose-only apply (animation preview): no rev, no persist, no oplog. */
+  private async applyTransient(op: Operation): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (this.ended || !this.meta) return { ok: false, error: "Session ended" };
+    if (op.kind !== "cmd" || op.cmd.type !== "anim.setTime") {
+      return { ok: false, error: "transient apply only supports anim.setTime" };
+    }
+    const doc = this.getDoc();
+    // Remember the resting pose: a persist/snapshot during preview must
+    // serialize that, not the preview frame (audit r2).
+    this.transientBase ??= new Map([...doc.objects.values()].map((o) => [o.id,
+      { position: [...o.position], rotation: [...o.rotation], scale: [...o.scale] }]));
+    const res = doc.execute(op.cmd);
+    if (!res.ok) {
+      // Reset failed (e.g. clip deleted mid-preview): restore the resting
+      // pose ourselves instead of persisting the last preview frame.
+      if (this.restoreTransientBase()) this.broadcast({ t: "reload", rev: this.meta!.rev });
+      return res;
+    }
+    if (op.cmd.time === 0) this.transientBase = null;
+    this.broadcast({ t: "applied", rev: this.meta!.rev, op, origin: "agent", transient: true });
+    return { ok: true };
+  }
+
+  /** Restores resting transforms and clears the preview bookkeeping. */
+  private restoreTransientBase(): boolean {
+    if (!this.transientBase) return false;
+    const doc = this.getDoc();
+    for (const [id, base] of this.transientBase) {
+      const o = doc.objects.get(id);
+      if (o) { o.position = base.position as typeof o.position; o.rotation = base.rotation as typeof o.rotation; o.scale = base.scale as typeof o.scale; }
+    }
+    this.transientBase = null;
+    return true;
+  }
+
+  /** Serializes with the resting pose swapped in during a preview. */
+  private serializeResting(): string {
+    const doc = this.getDoc();
+    if (!this.transientBase) return doc.serialize();
+    const posed = new Map([...doc.objects.values()].map((o) => [o.id,
+      { position: o.position, rotation: o.rotation, scale: o.scale }]));
+    for (const [id, base] of this.transientBase) {
+      const o = doc.objects.get(id);
+      if (o) { o.position = base.position as typeof o.position; o.rotation = base.rotation as typeof o.rotation; o.scale = base.scale as typeof o.scale; }
+    }
+    try {
+      return doc.serialize();
+    } finally {
+      for (const [id, pose] of posed) {
+        const o = doc.objects.get(id);
+        if (o) { o.position = pose.position; o.rotation = pose.rotation; o.scale = pose.scale; }
+      }
+    }
   }
 
   private markDirty(): void {
@@ -252,10 +398,10 @@ export class SessionDO extends DurableObject<Env> {
     void this.scheduleAlarm(LIMITS.persistDelayMs);
   }
 
-  private logOp(origin: string, kind: string): void {
-    this.oplog.push({ rev: this.meta!.rev, origin, kind, at: Date.now() });
+  private logOp(origin: string, kind: string, rev: number): void {
+    this.oplog.push({ rev, origin, kind, at: Date.now() });
     if (this.oplog.length > 200) this.oplog.splice(0, this.oplog.length - 200);
-    void this.ctx.storage.put("oplog", this.oplog);
+    if (!this.ended) void this.ctx.storage.put("oplog", this.oplog).catch(() => {});
   }
 
   private changes(sinceRev: number): unknown {
@@ -267,18 +413,30 @@ export class SessionDO extends DurableObject<Env> {
     };
   }
 
+  private snapshotStorageCache: SnapshotStorage | null = null;
   private snapshotStorage(): SnapshotStorage {
+    // Stable identity: snapshot.ts serializes per storage object (1.3.0).
+    if (this.snapshotStorageCache) return this.snapshotStorageCache;
     const storage = this.ctx.storage;
-    return {
+    this.snapshotStorageCache = {
+      // Gate writes on ended inside the wrapper: an operation queued
+      // before end() but executing after deleteAll must not resurrect data.
       get: ((keyOrKeys: string | string[]) =>
         Array.isArray(keyOrKeys) ? storage.get(keyOrKeys) : storage.get(keyOrKeys)) as SnapshotStorage["get"],
-      put: ((keyOrEntries: string | Record<string, unknown>, value?: unknown) =>
-        typeof keyOrEntries === "string" ? storage.put(keyOrEntries, value) : storage.put(keyOrEntries)) as SnapshotStorage["put"],
-      delete: (keys) => storage.delete(keys as string[]),
+      put: (async (keyOrEntries: string | Record<string, unknown>, value?: unknown) => {
+        if (this.ended) throw new Error("Session ended");
+        return typeof keyOrEntries === "string" ? storage.put(keyOrEntries, value) : storage.put(keyOrEntries);
+      }) as SnapshotStorage["put"],
+      delete: async (keys) => {
+        if (this.ended) throw new Error("Session ended");
+        return storage.delete(keys as string[]);
+      },
     };
+    return this.snapshotStorageCache;
   }
 
   private async snapshot(action: string, name?: string): Promise<unknown> {
+    if (this.ended || !this.meta) throw new Error("Session ended");
     const storage = this.snapshotStorage();
     if (action === "list") return { ok: true, snapshots: await listSnapshots(storage) };
     if (!name) throw new Error(`snapshot ${action} requires a name`);
@@ -286,7 +444,7 @@ export class SessionDO extends DurableObject<Env> {
       const entry = await saveSnapshot(
         storage,
         name,
-        this.getDoc().serialize(),
+        this.serializeResting(),
         { rev: this.meta!.rev, objects: this.getDoc().objects.size },
         {
           maxChars: LIMITS.maxDocumentChars,
@@ -299,6 +457,23 @@ export class SessionDO extends DurableObject<Env> {
       return { ok: true, snapshot: entry };
     }
     if (action === "restore") {
+      if (this.restoreInFlight) throw new Error("Another restore is already in progress; retry when it finishes.");
+      this.restoreInFlight = true;
+      try {
+        return await this.restoreSnapshot(storage, name);
+      } finally {
+        this.restoreInFlight = false;
+      }
+    }
+    if (action === "delete") {
+      await deleteSnapshot(storage, name);
+      return { ok: true, deleted: name };
+    }
+    throw new Error(`Unknown snapshot action "${action}"`);
+  }
+
+  private async restoreSnapshot(storage: SnapshotStorage, name: string): Promise<unknown> {
+    const revAtStart = this.meta!.rev;
       // Load and parse the target first: a typo or corrupt snapshot must not
       // overwrite the auto-pre-restore backup, and a failed backup must abort
       // the restore instead of silently replacing the scene with no way back.
@@ -316,21 +491,27 @@ export class SessionDO extends DurableObject<Env> {
           `Restore aborted: could not save the auto-pre-restore backup (${e instanceof Error ? e.message : String(e)}). Delete a snapshot and retry.`,
         );
       }
+      // A concurrent edit during read/backup must not be silently
+      // overwritten by the restore (1.3.0).
+      if (this.ended || !this.meta || this.meta.rev !== revAtStart) {
+        throw new Error("Restore aborted: the document changed while the snapshot was being read. Retry the restore.");
+      }
       this.doc = restored;
       this.doc.resetHistory();
       const meta = this.meta!;
-      meta.rev++;
+      const rev = ++meta.rev;
       meta.hasDoc = true;
-      this.logOp("agent", "snapshot-restore");
-      this.markDirty();
-      this.broadcast({ t: "reload", rev: meta.rev });
-      return { ok: true, restored: name, rev: meta.rev };
-    }
-    if (action === "delete") {
-      await deleteSnapshot(storage, name);
-      return { ok: true, deleted: name };
-    }
-    throw new Error(`Unknown snapshot action "${action}"`);
+      this.logOp("agent", "snapshot-restore", rev);
+      let persisted = true;
+      try {
+        await this.persist();
+      } catch (e) {
+        persisted = false;
+        this.markDirty();
+        console.error("restore persist failed", e instanceof Error ? e.message : String(e));
+      }
+      this.broadcast({ t: "reload", rev });
+      return { ok: true, restored: name, rev, ...(persisted ? {} : { persisted: false, warning: "Restored in memory; storage write failed and is retrying automatically." }) };
   }
 
   private broadcast(message: ServerMessage): void {
@@ -355,13 +536,14 @@ export class SessionDO extends DurableObject<Env> {
     // Rejecting Origin-bearing requests blocks CSRF-style calls from arbitrary websites .
     if (request.headers.has("Origin")) return json({ error: "Browser-origin requests are not accepted on the MCP endpoint" }, 403);
     if (!(await this.isAgent(bearerToken(request)))) {
+      if (!this.authFailRate.consume(1)) return json({ error: "Too many failed attempts, try again later" }, 429);
       return json({ error: "Unauthorized" }, 401, { "WWW-Authenticate": 'Bearer realm="facet"' });
     }
     this.touch(); // authenticated agent activity extends the session
     const declared = Number(request.headers.get("Content-Length") ?? 0);
-    if (declared > LIMITS.maxMcpBodyChars) return json({ error: "Request too large" }, 413);
-    const raw = await request.text();
-    if (raw.length > LIMITS.maxMcpBodyChars) return json({ error: "Request too large" }, 413);
+    if (declared > LIMITS.maxMcpBodyChars * 3) return json({ error: "Request too large" }, 413);
+    const raw = await readBodyCapped(request, LIMITS.maxMcpBodyChars);
+    if (raw === null) return json({ error: "Request too large" }, 413);
 
     let body: unknown;
     try {
@@ -387,13 +569,23 @@ export class SessionDO extends DurableObject<Env> {
       doc: () => this.getDoc(),
       apply: (op) => this.applyOp(op, "agent"),
       view: (action, params, timeoutMs) => this.view(action, params, timeoutMs),
-      documentReplaced: () => {
+      applyTransient: (op) => this.applyTransient(op),
+      documentReplaced: async () => {
+        if (this.ended || !this.meta) throw new Error("Session ended");
         const meta = this.meta!;
-        meta.rev++;
+        const rev = ++meta.rev;
         meta.hasDoc = true;
-        this.logOp("agent", "reload");
-        this.markDirty();
-        this.broadcast({ t: "reload", rev: meta.rev });
+        this.logOp("agent", "reload", rev);
+        let persisted = true;
+        try {
+          await this.persist();
+        } catch (e) {
+          persisted = false;
+          this.markDirty();
+          console.error("documentReplaced persist failed", e instanceof Error ? e.message : String(e));
+        }
+        this.broadcast({ t: "reload", rev });
+        return { persisted, rev };
       },
       snapshot: (action, name) => this.snapshot(action, name),
       toolGroups: new URL(request.url).searchParams.get("tools")?.split(",").map((g) => g.trim()).filter(Boolean),
@@ -445,6 +637,10 @@ export class SessionDO extends DurableObject<Env> {
 
   private async upgrade(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return text("Expected a WebSocket upgrade", 426);
+    if (this.ctx.getWebSockets().length >= LIMITS.maxSocketsPerSession) return text("Too many app connections for this session", 429);
+    // Unauthenticated upgrade loop must not burn storage writes via
+    // scheduleAlarm: same window as failed auth attempts.
+    if (!this.authFailRate.consume(1)) return text("Too many connection attempts, try again later", 429);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
@@ -484,6 +680,7 @@ export class SessionDO extends DurableObject<Env> {
     }
     if (!state.authed) return void ws.close(4001, "unauthorized");
     this.touch();
+    if (!this.appRate.consume(1)) return this.send(ws, { t: "error", message: "Too many operations, slow down", code: "rate" });
     if (msg.t === "ping") return this.send(ws, { t: "pong" });
     if (msg.t === "viewResult") {
       const pending = this.pendingViews.get(msg.id);
@@ -496,7 +693,7 @@ export class SessionDO extends DurableObject<Env> {
       return;
     }
 
-    const res = this.applyOp(msg.op, "app", msg.id);
+    const res = await this.applyOp(msg.op, "app", msg.id);
     if (!res.ok) this.send(ws, { t: "error", message: res.error, code: "rejected", id: msg.id });
   }
 
@@ -542,16 +739,24 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private persist(): Promise<void> {
-    this.persistChain = this.persistChain.then(() => this.persistInner()).catch(() => {});
-    return this.persistChain;
+    // Errors propagate to the caller (1.3.0 — no fake acks); the chain
+    // itself stays alive for the next persist.
+    const run = this.persistChain.then(() => this.persistInner());
+    this.persistChain = run.catch(() => {});
+    return run;
   }
 
   private async persistInner(): Promise<void> {
     const meta = this.meta;
-    if (!meta || this.ended) return;
+    if (!meta) return;
+    if (this.ended) throw new Error("Session ended before persist");
     const revAtStart = meta.rev;
+    // Coalescing: a queued persist whose rev a later write already covered
+    // (persistInner serializes the live doc, so it may include newer edits)
+    // must not rewrite the whole document again.
+    if (revAtStart <= this.persistedRev && !this.dirty) return;
     if (this.doc && meta.hasDoc) {
-      const textDoc = this.doc.serialize();
+      const textDoc = this.serializeResting();
       // Write chunks under a NEW generation, then meta last : a crash mid-persist
       // leaves the old meta pointing at intact old chunks, never a mixed document.
       const prevGen = meta.generation;
@@ -564,21 +769,34 @@ export class SessionDO extends DurableObject<Env> {
       for (let i = 0; i < keys.length; i += 100) {
         await this.ctx.storage.put(Object.fromEntries(keys.slice(i, i + 100).map((k) => [k, chunks[k]])));
       }
+      const docHash = await sha256Hex(textDoc);
+      if (this.ended) throw new Error("Session ended before persist");
+      // Store a clone pinned to revAtStart (1.3.0): an edit that landed
+      // during the hash await must not make stored meta claim a newer
+      // rev than the chunks/hash beside it. Live meta still learns the
+      // generation so the next persist does not reuse it.
+      await this.ctx.storage.put("meta", { ...meta, rev: revAtStart, generation: gen, chunks: count, docHash });
       meta.generation = gen;
       meta.chunks = count;
-      meta.docHash = await sha256Hex(textDoc);
-      if (this.ended) return; // end()/expiry owns storage now
-      await this.ctx.storage.put("meta", meta);
-      // Best-effort cleanup of the previous generation (and legacy unversioned chunks).
+      meta.docHash = docHash;
+      if (revAtStart >= this.persistedMeta.rev) {
+        this.persistedMeta = { rev: revAtStart, hasDoc: meta.hasDoc, chunks: count, generation: gen, docHash };
+      }
+      // Best-effort cleanup: the document is already safe; a cleanup
+      // failure must not make this persist look failed.
       const stale = Array.from({ length: prevChunks }, (_, i) => (prevGen === undefined ? `doc:${i}` : `doc:${prevGen}:${i}`));
-      if (stale.length > 0) await this.ctx.storage.delete(stale);
+      if (stale.length > 0) await this.ctx.storage.delete(stale).catch(() => {});
     } else {
-      await this.ctx.storage.put("meta", meta);
+      await this.ctx.storage.put("meta", { ...meta, rev: revAtStart });
+      if (revAtStart >= this.persistedMeta.rev) {
+        this.persistedMeta = { rev: revAtStart, hasDoc: meta.hasDoc, chunks: meta.chunks, generation: meta.generation, docHash: meta.docHash };
+      }
     }
     // Edits that landed while persisting are not in textDoc; keep dirty so
     // the next alarm flushes them (review Claude P1).
     if (meta.rev === revAtStart) this.dirty = false;
     else void this.scheduleAlarm(LIMITS.persistDelayMs);
+    // On throw above, dirty stays true and callers schedule the retry.
   }
 
   override async alarm(): Promise<void> {
@@ -590,6 +808,7 @@ export class SessionDO extends DurableObject<Env> {
       this.ended = true;
       for (const ws of this.ctx.getWebSockets()) ws.close(1001, "session expired");
       await this.persistChain; // same resurrection race as end()
+      await drainSnapshots(this.snapshotStorage());
       await this.ctx.storage.deleteAll();
       this.meta = null;
       this.doc = null;
@@ -597,8 +816,15 @@ export class SessionDO extends DurableObject<Env> {
       return;
     }
 
-    if (this.dirty) await this.persist();
-    else await this.ctx.storage.put("meta", meta); // keeps lastActive fresh across evictions
+    try {
+      if (this.dirty) await this.persist();
+      else await this.ctx.storage.put("meta", this.pinnedMeta()); // lastActive fresh, pointers pinned
+    } catch (e) {
+      // A storage failure must not kill the alarm chain: retry + expiry
+      // both depend on the next alarm being scheduled below.
+      this.dirty = true;
+      console.error("alarm persist failed", e instanceof Error ? e.message : String(e));
+    }
 
     let waitingForHello = false;
     for (const ws of this.ctx.getWebSockets()) {
@@ -608,7 +834,9 @@ export class SessionDO extends DurableObject<Env> {
       else waitingForHello = true;
     }
 
-    const next = waitingForHello ? LIMITS.helloTimeoutMs : Math.min(LIMITS.sessionIdleTtlMs, 6 * 3_600_000);
+    const next = this.dirty
+      ? LIMITS.persistDelayMs // retry the failed persist in seconds, not hours
+      : waitingForHello ? LIMITS.helloTimeoutMs : Math.min(LIMITS.sessionIdleTtlMs, 6 * 3_600_000);
     await this.ctx.storage.setAlarm(now + next);
   }
 }

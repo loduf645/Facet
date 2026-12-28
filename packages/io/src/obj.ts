@@ -20,9 +20,27 @@ export interface ObjExportOptions {
 export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}): ExportFile[] {
   const baseName = safeName(opts.baseName ?? "facet-scene", "facet-scene");
   const lines: string[] = opts.vertexColors ? [`# Facet OBJ export (vertex colours)`] : [`# Facet OBJ export`, `mtllib ${baseName}.mtl`];
+  if (opts.vertexColors) {
+    const glassy = [...new Set(objects.flatMap((o) => (o.materials ?? []).filter((m) => (m?.transmission ?? 0) > 0).map((m) => m!.name)))];
+    for (const name of glassy) {
+      lines.push(`# WARNING: material "${name.replace(/[\r\n]+/g, " ")}" uses transmission (glass-like). Roblox ignores it: set Transparency manually on the imported MeshPart.`);
+    }
+  }
   const mtl: string[] = ["# Facet MTL export"];
   const files: ExportFile[] = [];
   const writtenMaterials = new Set<string>();
+  // Dedup by identity, not by safeName: two materials "Red!"/"Red?" (or
+  // the same name twice) used to collapse into one newmtl, silently
+  // exporting the second object in the first material's colour.
+  const materialNames = new Map<ExportMaterial | undefined, string>();
+  const usedNames = new Set<string>();
+  const uniqueName = (base: string): string => {
+    let name = base;
+    for (let i = 2; usedNames.has(name); i++) name = `${base}_${i}`;
+    usedNames.add(name);
+    return name;
+  };
+  const textureFiles = new Map<object, string>();
 
   let vBase = 1;
   let vtBase = 1;
@@ -100,11 +118,15 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
       if (matId !== currentMat) {
         currentMat = matId;
         const material = obj.materials?.[matId];
-        const matName = safeName(material?.name ?? `default_${matId}`);
+        let matName = materialNames.get(material);
+        if (!matName) {
+          matName = uniqueName(safeName(material?.name ?? `default_${matId}`));
+          materialNames.set(material, matName);
+        }
         if (!opts.vertexColors) lines.push(`usemtl ${matName}`);
         if (!opts.vertexColors && !writtenMaterials.has(matName)) {
           writtenMaterials.add(matName);
-          writeMaterial(mtl, files, matName, material);
+          writeMaterial(mtl, files, matName, material, textureFiles, uniqueName);
         }
       }
       const corners = mesh.faces[f].map((v, c) => (faceUv ? `${vBase + v}/${faceUv[f][c]}` : `${vBase + v}`));
@@ -121,7 +143,14 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
   return [objFile, { name: `${baseName}.mtl`, mime: "text/plain", data: mtl.join("\n") + "\n" }, ...files];
 }
 
-function writeMaterial(mtl: string[], files: ExportFile[], name: string, m: ExportMaterial | undefined): void {
+function writeMaterial(
+  mtl: string[],
+  files: ExportFile[],
+  name: string,
+  m: ExportMaterial | undefined,
+  textureFiles: Map<object, string>,
+  uniqueName: (base: string) => string,
+): void {
   const c = m?.baseColor ?? [0.8, 0.8, 0.8, 1];
   mtl.push(`newmtl ${name}`);
   mtl.push(`Kd ${num(c[0])} ${num(c[1])} ${num(c[2])}`);
@@ -129,7 +158,11 @@ function writeMaterial(mtl: string[], files: ExportFile[], name: string, m: Expo
   if (m?.emissive) mtl.push(`Ke ${num(m.emissive[0])} ${num(m.emissive[1])} ${num(m.emissive[2])}`);
   mtl.push(`Ns ${num(Math.max(0, 1 - (m?.roughness ?? 0.5)) * 1000)}`);
   if (m?.texture) {
-    const fileName = `${safeName(m.texture.name, name)}.png`;
+    let fileName = textureFiles.get(m.texture);
+    if (!fileName) {
+      fileName = `${uniqueName(safeName(m.texture.name, name))}.png`;
+      textureFiles.set(m.texture, fileName);
+    }
     mtl.push(`map_Kd ${fileName}`);
     if (!files.some((f) => f.name === fileName)) {
       files.push({

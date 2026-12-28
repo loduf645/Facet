@@ -28,6 +28,8 @@ export interface AppState {
   moveAxis: "free" | "x" | "y" | "z";
   /** Grid snap for object move: primary object lands on step multiples. */
   snap: { on: boolean; step: number };
+  /** True while an MCP preview pose is on the doc; autosave must skip it. */
+  transientPose: boolean;
   loopCutTool: boolean;
   /** Edit-mode box selection armed: next drag draws a selection rectangle. */
   boxSelect: boolean;
@@ -57,7 +59,7 @@ export const app: AppState = {
   proportional: { on: false, radius: 0.35 },
   moveTool: true,
   moveAxis: "free",
-  snap: { on: false, step: 0.25 },
+  snap: { on: false, step: (() => { try { const v = Number(localStorage.getItem("facet.snapStep")); return [0.1, 0.25, 0.5, 1].includes(v) ? v : 0.25; } catch { return 0.25; } })() },
   loopCutTool: false,
   boxSelect: false,
   placeTargetId: null,
@@ -67,6 +69,7 @@ export const app: AppState = {
   anim: { clipId: null, time: 0, playing: false, autoKey: true },
   sync: null,
   activeDrag: null,
+  transientPose: false,
 };
 
 const dragEndListeners = new Set<() => void>();
@@ -226,6 +229,7 @@ export function validateSelection(): void {
  * armed one-shot tools.
  */
 export function resetTransientState(full = false): void {
+  app.transientPose = false; // a stuck preview flag must never kill autosave for the session
   app.placeTargetId = null;
   app.loopCutTool = false;
   app.boxSelect = false;

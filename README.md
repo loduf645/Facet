@@ -99,7 +99,7 @@ akun Cloudflare-mu sendiri; setelah itu ia bekerja sendiri tanpa dirawat.
    (`pnpm dlx wrangler deploy` di folder itu). Durable Objects terkonfigurasi di
    `wrangler.jsonc`.
 3. Set secret `SESSION_SECRET` di Worker (string acak panjang):
-   `pnpm dlx wrangler secret put SESSION_SECRET`.
+   `pnpm dlx wrangler secret put SESSION_SECRET`. Opsional tapi disarankan: set juga `MINT_SECRET` agar hanya kamu yang bisa membuat sesi di servermu, lalu isi nilai yang sama di kolom "Server secret" pada sheet AI agent di aplikasi (detail: docs/SELF-HOST.md).
 4. Untuk deploy otomatis dari GitHub Actions, tambahkan secret repo
    `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID`.
 5. Di aplikasi: Menu → AI agent (MCP) → masukkan URL Worker-mu →
@@ -107,10 +107,10 @@ akun Cloudflare-mu sendiri; setelah itu ia bekerja sendiri tanpa dirawat.
 
 ## Status
 
-Rilis stabil 1.2.0 (lihat `CHANGELOG.md`). Terverifikasi live di
+Rilis stabil 1.3.0 (lihat `CHANGELOG.md`). Terverifikasi live di
 perangkat asli:
 82 tool MCP (Boolean, edge bevel, grup, layer texture + impor gambar,
 sembunyi/kunci objek), guide onboarding, daftar objek, edit titik,
 box select, pipet warna, save/open/export langsung ke
 `Documents/Facet`, ekspor Roblox sekali-import (OBJ vertex colour +
-skala stud), `.rbxm` di Roblox Studio. 595 unit test hijau.
+skala stud), `.rbxm` di Roblox Studio. 621 unit test hijau.

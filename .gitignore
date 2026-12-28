@@ -17,3 +17,4 @@ apps/mobile/android/app/src/main/res/xml/config.xml
 *.jks
 *.keystore
 keystore.properties
+*.keystore.b64

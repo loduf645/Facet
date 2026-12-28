@@ -53,15 +53,48 @@ const chunkKeys = (meta: SnapshotMeta) =>
 
 const publicMeta = ({ chunks: _chunks, generation: _generation, hash: _hash, ...rest }: SnapshotMeta): PublicSnapshotMeta => rest;
 
-async function loadIndex(storage: SnapshotStorage): Promise<SnapshotMeta[]> {
-  return (await storage.get<SnapshotMeta[]>(INDEX_KEY)) ?? [];
+/**
+ * Per-storage serialization (1.3.0): parallel save/delete/read used to
+ * interleave at the hash/body awaits — lost index updates, generation
+ * collisions on the same name, cap bypass, delete resurrecting entries.
+ * Every public operation now queues behind the previous one for the same
+ * storage object. Callers must pass a stable storage object (session.ts
+ * caches its wrapper) or each call would get its own queue.
+ */
+const queues = new WeakMap<SnapshotStorage, Promise<unknown>>();
+function serialized<T>(storage: SnapshotStorage, fn: () => Promise<T>): Promise<T> {
+  const prev = queues.get(storage) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const settled = run.catch(() => undefined);
+  queues.set(storage, settled);
+  // Don't retain the last result (a read can be a 25M-char snapshot).
+  void settled.then(() => { if (queues.get(storage) === settled) queues.delete(storage); });
+  return run;
 }
 
-export async function listSnapshots(storage: SnapshotStorage): Promise<PublicSnapshotMeta[]> {
+/** Resolves when every queued snapshot operation for this storage finished. */
+export function drainSnapshots(storage: SnapshotStorage): Promise<unknown> {
+  return queues.get(storage) ?? Promise.resolve();
+}
+
+async function loadIndex(storage: SnapshotStorage): Promise<SnapshotMeta[]> {
+  const index = (await storage.get<SnapshotMeta[]>(INDEX_KEY)) ?? [];
+  // Legacy entries have no bytes: measure the legacy value so the total
+  // cap cannot be bypassed by pre-chunking snapshots.
+  for (const entry of index) {
+    if (entry.bytes === undefined && entry.generation === undefined) {
+      const legacy = await storage.get<string>(legacyKey(entry.name));
+      entry.bytes = legacy?.length ?? 0;
+    }
+  }
+  return index;
+}
+
+async function listSnapshotsInner(storage: SnapshotStorage): Promise<PublicSnapshotMeta[]> {
   return (await loadIndex(storage)).map(publicMeta);
 }
 
-export async function saveSnapshot(
+async function saveSnapshotInner(
   storage: SnapshotStorage,
   name: string,
   textDoc: string,
@@ -117,7 +150,7 @@ export async function saveSnapshot(
   return publicMeta(entry);
 }
 
-export async function readSnapshot(
+async function readSnapshotInner(
   storage: SnapshotStorage,
   name: string,
   hash: (text: string) => Promise<string>,
@@ -140,7 +173,7 @@ export async function readSnapshot(
   return joined;
 }
 
-export async function deleteSnapshot(storage: SnapshotStorage, name: string): Promise<void> {
+async function deleteSnapshotInner(storage: SnapshotStorage, name: string): Promise<void> {
   const index = await loadIndex(storage);
   const entry = index.find((s) => s.name === name);
   if (!entry) throw new Error(`No snapshot named "${name}"`);
@@ -151,4 +184,28 @@ export async function deleteSnapshot(storage: SnapshotStorage, name: string): Pr
     index.filter((s) => s.name !== name),
   );
   await storage.delete([...chunkKeys(entry), legacyKey(name)]).catch(() => undefined);
+}
+
+export function listSnapshots(storage: SnapshotStorage): Promise<PublicSnapshotMeta[]> {
+  return serialized(storage, () => listSnapshotsInner(storage));
+}
+export function saveSnapshot(
+  storage: SnapshotStorage,
+  name: string,
+  textDoc: string,
+  info: { rev: number; objects: number },
+  limits: SnapshotLimits,
+  hash: (text: string) => Promise<string>,
+): Promise<PublicSnapshotMeta> {
+  return serialized(storage, () => saveSnapshotInner(storage, name, textDoc, info, limits, hash));
+}
+export function readSnapshot(
+  storage: SnapshotStorage,
+  name: string,
+  hash: (text: string) => Promise<string>,
+): Promise<string> {
+  return serialized(storage, () => readSnapshotInner(storage, name, hash));
+}
+export function deleteSnapshot(storage: SnapshotStorage, name: string): Promise<void> {
+  return serialized(storage, () => deleteSnapshotInner(storage, name));
 }

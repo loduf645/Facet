@@ -61,6 +61,9 @@ function build(objects: ExportObject[], opts: { smooth?: boolean; animations?: E
       pbr.baseColorTexture = { index: textures.length - 1 };
     }
     const material: Record<string, unknown> = { name: m.name, pbrMetallicRoughness: pbr };
+    if ((m.transmission ?? 0) > 0) {
+      material.extensions = { KHR_materials_transmission: { transmissionFactor: m.transmission } };
+    }
     if (m.baseColor[3] < 1) material.alphaMode = "BLEND";
     if (m.emissive) material.emissiveFactor = [...m.emissive];
     materials.push(material);
@@ -159,6 +162,9 @@ function build(objects: ExportObject[], opts: { smooth?: boolean; animations?: E
     accessors,
   };
   if (materials.length > 0) json.materials = materials;
+  if (materials.some((m) => (m as { extensions?: object }).extensions)) {
+    json.extensionsUsed = ["KHR_materials_transmission"];
+  }
   if (animations.length > 0) json.animations = animations;
   if (textures.length > 0) {
     json.textures = textures;

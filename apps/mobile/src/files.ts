@@ -3,10 +3,23 @@ import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
 import { bytesToBase64, importGltf, importObj, importRbxm, importStl, safeName, type ExportFile, type ImportResult } from "@facet/io";
 import { FacetDocument } from "@facet/engine";
-import { app, documentReplaced, select, toast } from "./state";
+import { app, documentReplaced, emit, select, toast } from "./state";
 import { confirmDialog } from "./dialog";
 
 export const project = { name: "Untitled" };
+
+import pkg from "../package.json";
+export const APP_VERSION: string = pkg.version;
+/** Last autosave outcome, shown under the project name (1.3.0). */
+export const autosaveState: { at: number | null; ok: boolean; project: string | null } = { at: null, ok: true, project: null };
+/** Call when a different project replaces the scene (even with the same name). */
+export function resetAutosaveState(): void {
+  lastSavedFile = null; // a different project must re-confirm overwriting a same-named file
+  autosaveState.at = null;
+  autosaveState.ok = true;
+  autosaveState.project = null;
+  emit();
+}
 
 const NAME_KEY = "facet.projectName";
 const PREV_NAME_KEY = "facet.prevProjectName";
@@ -196,26 +209,83 @@ export async function writeAutosave(text: string): Promise<boolean> {
   let newest: string | null = null;
   try { newest = localStorage.getItem(AUTOSAVE_META_KEY); } catch { /* ignore */ }
   const target = newest === AUTOSAVE ? AUTOSAVE_B : AUTOSAVE;
-  if (!(await writeSlot(target, text))) return false;
+  if (!(await writeSlot(target, text))) {
+    autosaveState.at = Date.now(); autosaveState.ok = false; autosaveState.project = project.name; emit();
+    return false;
+  }
   try { localStorage.setItem(AUTOSAVE_META_KEY, target); } catch { /* ignore */ }
+  autosaveState.at = Date.now(); autosaveState.ok = true; autosaveState.project = project.name; emit();
   return true;
 }
 
-export async function readAutosave(): Promise<string | null> {
+export interface AutosaveRead {
+  /** Newest slot that still parses, or null (fresh install / both damaged). */
+  text: string | null;
+  /**
+   * Newest non-empty slot that failed to parse (torn write, or a legacy
+   * scene the current caps reject). Reported so the caller can warn and
+   * preserve it instead of silently opening an empty scene and letting
+   * the next edits overwrite both slots (release gate 1.3.0).
+   */
+  damagedText: string | null;
+}
+
+export async function readAutosaveState(): Promise<AutosaveRead> {
   let newest: string | null = null;
   try { newest = localStorage.getItem(AUTOSAVE_META_KEY); } catch { /* ignore */ }
   const order = newest === AUTOSAVE_B ? [AUTOSAVE_B, AUTOSAVE] : [AUTOSAVE, AUTOSAVE_B];
+  let damagedText: string | null = null;
+  let good: { slot: string; text: string } | null = null;
   for (const slot of order) {
     const text = await readSlot(slot);
     if (!text) continue;
     try {
       FacetDocument.fromText(text);
-      return text;
+      good ??= { slot, text };
     } catch {
-      // torn write in this slot: try the older copy
+      // torn write in this slot: remember it, try the older copy
+      damagedText ??= text;
     }
   }
-  return null;
+  if (good) {
+    // Point metadata at the good slot: the next write must target the
+    // damaged slot, not overwrite the only surviving copy.
+    if (good.slot !== order[0]) { try { localStorage.setItem(AUTOSAVE_META_KEY, good.slot); } catch { /* ignore */ } }
+    return { text: good.text, damagedText };
+  }
+  return { text: null, damagedText };
+}
+
+export async function readAutosave(): Promise<string | null> {
+  return (await readAutosaveState()).text;
+}
+
+const AUTOSAVE_DAMAGED = "autosave.damaged.facet";
+
+/**
+ * Keeps a damaged autosave out of the rotating slots' reach: parked in
+ * app data, and on Android also copied to Documents/Facet as
+ * recovered-autosave.facet so the user can see/share the raw file.
+ * Returns where the visible copy landed, or null when only parked.
+ */
+export async function preserveDamagedAutosave(text: string): Promise<string | null> {
+  const slotOk = await writeSlot(AUTOSAVE_DAMAGED, text);
+  if (!native()) return slotOk ? "aside" : null;
+  // Same damaged text on every launch must not overwrite a copy the user
+  // may have edited in Documents/Facet meanwhile.
+  try {
+    if (localStorage.getItem("facet.damagedPreserved") === `${text.length}:${[...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)}`) return "Documents/Facet";
+  } catch { /* ignore */ }
+  try {
+    const where = await deliverFiles(
+      [{ name: "recovered-autosave.facet", mime: "application/json", data: text }],
+      "recovered-autosave.facet",
+    );
+    try { localStorage.setItem("facet.damagedPreserved", `${text.length}:${[...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)}`); } catch { /* ignore */ }
+    return where;
+  } catch {
+    return slotOk ? "aside" : null;
+  }
 }
 export const readPrevAutosave = (): Promise<string | null> => readSlot(AUTOSAVE_PREV);
 
@@ -263,6 +333,7 @@ export async function restorePrevScene(): Promise<void> {
   }
   if (!(await backupOrConfirm())) return;
   app.doc.load(prev);
+  resetAutosaveState();
   setProjectName(prevName);
   select(null);
   documentReplaced();
@@ -299,6 +370,7 @@ async function openProjectText(text: string, fileName: string): Promise<void> {
   }))) return;
   if (!(await backupOrConfirm())) return;
   app.doc.load(text);
+  resetAutosaveState();
   setProjectName(fileName.replace(/\.facet$/i, ""));
   select(null);
   documentReplaced();

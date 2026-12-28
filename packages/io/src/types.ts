@@ -15,6 +15,8 @@ export interface ExportMaterial {
   metallic: number;
   roughness: number;
   emissive?: [number, number, number];
+  /** 0-1; Roblox has no transmission, exporters warn instead of dropping it silently. */
+  transmission?: number;
   texture?: ExportTexture;
 }
 
