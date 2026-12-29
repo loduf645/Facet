@@ -50,8 +50,6 @@ export interface ExportObject {
   key?: string;
   local?: ExportLocalTransform;
   mesh: EditMesh;
-  /** Pre-bake local mesh deciding crease smooth/sharp grouping (non-uniform scale). */
-  creaseGuide?: EditMesh;
   /** Indexed by `mesh.materialIds[face]`. Missing entries mean "default material". */
   materials?: (ExportMaterial | undefined)[];
 }

@@ -44,7 +44,7 @@ import {
 import { deformMesh } from "@facet/deform";
 import { eulerMatrix, mulVec } from "./transform";
 import { decimateMesh } from "@facet/decimate";
-import { exportScene, type ExportAnimation, type ExportFile, type ExportFormat, type ExportMaterial, type ExportObject, type ImportedObject, type RbxmExportOptions } from "@facet/io";
+import { exportScene, type ExportAnimation, type ExportFile, type ExportFormat, type ExportMaterial, type ExportObject, type ImportedObject } from "@facet/io";
 import type { Command } from "@facet/protocol";
 import { commandSchema } from "@facet/protocol";
 import { applyMask, maskSummary, maskWeights, type MaskSpec } from "@facet/mask";
@@ -996,17 +996,12 @@ export class FacetDocument {
         const projected = cmd.smooth
           ? obj.mesh.faceCount * 4
           : obj.mesh.faceCount + selected.reduce((n, f) => n + Math.max(0, (obj.mesh.faces[f]?.length ?? 1) - 1), 0);
-        // Vertices grow too (centre + edge midpoints per face). Smooth mode
-        // processes the whole mesh regardless of cmd.faces, so count all.
-        const counted = cmd.smooth ? obj.mesh.faces.map((_, i) => i) : selected;
-        const projectedVerts = obj.mesh.vertexCount + counted.reduce((n, f) => n + 1 + (obj.mesh.faces[f]?.length ?? 0), 0);
+        // Vertices grow too (centre + edge midpoints per selected face).
+        const projectedVerts = obj.mesh.vertexCount + selected.reduce((n, f) => n + 1 + (obj.mesh.faces[f]?.length ?? 0), 0);
         if (projected > 1_000_000 || projectedVerts > 1_000_000) {
           throw new CommandError(`Subdivide would exceed 1,000,000 faces/vertices (about ${projected.toLocaleString()} faces); decimate first`);
         }
-        if (cmd.smooth) {
-          const mesh = subdivideSmooth(obj.mesh);
-          return { changes: [this.replaceMesh(obj, mesh)], result: this.uvClearedResult(obj.mesh, mesh) };
-        }
+        if (cmd.smooth) return { changes: [this.replaceMesh(obj, subdivideSmooth(obj.mesh))] };
         const { mesh, faces } = subdivideFaces(obj.mesh, cmd.faces);
         return { changes: [this.replaceMesh(obj, mesh)], result: { ...this.selectResult(faces, cmd.includeSelectFaces), ...this.uvClearedResult(obj.mesh, mesh) } };
       }
@@ -1054,9 +1049,8 @@ export class FacetDocument {
       case "mesh.decimate": {
         const obj = this.object(cmd.id);
         const res = decimateMesh(obj.mesh, { targetTriangles: cmd.targetTriangles, ratio: cmd.ratio, protectBoundary: cmd.protectBoundary });
-        const changed = res.after.triangles !== res.before.triangles;
-        const result = { before: res.before, after: res.after, reachedTarget: res.reachedTarget, ...(changed ? this.uvClearedResult(obj.mesh, res.mesh) : {}) };
-        if (!changed) return { changes: [], result }; // already within budget
+        const result = { before: res.before, after: res.after, reachedTarget: res.reachedTarget };
+        if (res.after.triangles === res.before.triangles) return { changes: [], result }; // already within budget
         return { changes: [this.replaceMesh(obj, res.mesh)], result };
       }
       case "mesh.proportionalTranslate": {
@@ -1432,23 +1426,6 @@ export class FacetDocument {
       if (pose.rotation) obj.rotation = pose.rotation;
       if (pose.scale) obj.scale = pose.scale;
     }
-    // Mirror copies follow the posed source (transform only; mesh/slots are
-    // already synced and cloning them per preview frame would be wasteful).
-    for (const obj of this.objects.values()) {
-      if (!obj.mirrorOf) continue;
-      const src = this.objects.get(obj.mirrorOf.sourceId);
-      if (!src) continue;
-      const axis = { x: 0, y: 1, z: 2 }[obj.mirrorOf.axis];
-      const position = [...src.position] as Vec3;
-      position[axis] = 2 * obj.mirrorOf.plane - position[axis];
-      const scale = [...src.scale] as Vec3;
-      scale[axis] = -scale[axis];
-      const rotation = [...src.rotation] as Vec3;
-      for (let i = 0; i < 3; i++) if (i !== axis) rotation[i] = -rotation[i];
-      obj.position = position;
-      obj.rotation = rotation;
-      obj.scale = scale;
-    }
   }
 
   /**
@@ -1548,16 +1525,10 @@ export class FacetDocument {
   toExportObjects(objectIds?: string[], opts: { local?: boolean } = {}): ExportObject[] {
     const wanted = objectIds ? new Set(objectIds) : null;
     const out: ExportObject[] = [];
-    // One flattened texture per textureId, shared by every slot/object using
-    // it (boolean results repeat slots; identity matters for exporters that
-    // group by texture, and flattening per slot wastes memory).
-    const flattened = new Map<string, { name: string; width: number; height: number; pixels: Uint8ClampedArray }>();
     for (const obj of this.objects.values()) {
       if (obj.visible === false) continue; // hidden objects never export
       if (wanted && !wanted.has(obj.id)) continue;
       const mesh = obj.mesh.clone();
-      const nonUniform = Math.abs(obj.scale[0]) !== Math.abs(obj.scale[1]) || Math.abs(obj.scale[1]) !== Math.abs(obj.scale[2]);
-      const creaseGuide = !opts.local && nonUniform ? obj.mesh.clone() : undefined;
       if (!opts.local) mesh.positions = mesh.positions.map((p) => applyTransform(p, obj.position, obj.rotation, obj.scale));
       const flips = !opts.local && obj.scale.filter((s) => s < 0).length % 2 === 1;
       const final = flips ? new EditMesh(mesh.positions, mesh.faces.map((f) => f.slice().reverse()), mesh.materialIds, mesh.uvs?.map((f) => f.slice().reverse()) ?? null) : mesh;
@@ -1565,11 +1536,6 @@ export class FacetDocument {
         const m = id ? this.materials.get(id) : undefined;
         if (!m) return undefined;
         const tex = m.textureId ? this.textures.get(m.textureId) : undefined;
-        let texture = tex && m.textureId ? flattened.get(m.textureId) : undefined;
-        if (tex && m.textureId && !texture) {
-          texture = { name: tex.name, width: tex.doc.width, height: tex.doc.height, pixels: tex.doc.flatten() };
-          flattened.set(m.textureId, texture);
-        }
         return {
           name: m.name,
           baseColor: m.baseColor,
@@ -1577,14 +1543,13 @@ export class FacetDocument {
           roughness: m.roughness,
           emissive: m.emissive,
           transmission: m.transmission ?? 0,
-          texture,
+          texture: tex ? { name: tex.name, width: tex.doc.width, height: tex.doc.height, pixels: tex.doc.flatten() } : undefined,
         };
       });
       out.push({
         name: obj.name,
         key: obj.id,
         mesh: final,
-        ...(creaseGuide ? { creaseGuide } : {}),
         materials: materials.map((m) => m ?? undefined),
         ...(opts.local ? { local: { position: [...obj.position] as Vec3, rotation: eulerToQuaternion(obj.rotation), scale: [...obj.scale] as Vec3 } } : {}),
       });
@@ -1596,66 +1561,27 @@ export class FacetDocument {
    * `clipId` (glb/gltf only) exports objects un-baked with the clip as a glTF animation.
    * Other formats have no animation, so they ignore it and bake the current pose.
    */
-  exportAs(format: ExportFormat, opts: { objectIds?: string[]; baseName?: string; clipId?: string; rbxm?: RbxmExportOptions; obj?: { vertexColors?: boolean; scale?: number }; defaultMaterial?: boolean } = {}): ExportFile[] {
-    const clip = opts.clipId !== undefined && (format === "glb" || format === "gltf") ? this.clip(opts.clipId) : undefined;
-    // A clip with no keys on the objects actually exported must not switch the
-    // export to un-baked nodes: it exports static and baked, as without a clip.
-    // Empty meshes produce no glTF node, so their keys do not count either.
-    const wanted = opts.objectIds ? new Set(opts.objectIds) : null;
-    const exportedIds = new Set(
-      [...this.objects.values()]
-        .filter((o) => o.visible !== false && o.mesh.faceCount > 0 && (!wanted || wanted.has(o.id)))
-        .map((o) => o.id),
-    );
-    // Bake only tracks that can appear in the file: exported, unlocked
-    // objects (locked objects never move, in app or export), plus mirrored
-    // tracks synthesized for live mirror copies of keyed sources so the
-    // copy follows in the exported animation as it does in the app.
-    const tracks = clip
-      ? clip.tracks.flatMap((track) => {
-          const src = this.objects.get(track.objectId);
-          if (!src || src.locked || track.keys.length === 0) return [];
-          const out = exportedIds.has(track.objectId) ? [track] : [];
-          for (const copy of this.objects.values()) {
-            if (copy.mirrorOf?.sourceId !== track.objectId || !exportedIds.has(copy.id)) continue;
-            const axis = { x: 0, y: 1, z: 2 }[copy.mirrorOf.axis];
-            const plane = copy.mirrorOf.plane;
-            out.push({
-              ...track,
-              objectId: copy.id,
-              keys: track.keys.map((k) => ({
-                ...k,
-                value: k.value.map((v, i) =>
-                  track.channel === "position" && i === axis ? 2 * plane - v
-                  : track.channel === "rotation" && i !== axis ? -v
-                  : track.channel === "scale" && i === axis ? -v
-                  : v,
-                ) as Vec3,
-              })),
-            });
-          }
-          return out;
-        })
-      : [];
-    const channels = clip
-      ? bakeClip({ ...clip, tracks }).map((b) => ({
+  exportAs(format: ExportFormat, opts: { objectIds?: string[]; baseName?: string; clipId?: string; rbxm?: { mode?: "meshpart" | "wedges" }; obj?: { vertexColors?: boolean; scale?: number } } = {}): ExportFile[] {
+    const withAnim = opts.clipId !== undefined && (format === "glb" || format === "gltf");
+    const clip = withAnim ? this.clip(opts.clipId!) : undefined;
+    const objects = this.toExportObjects(opts.objectIds, { local: withAnim });
+    // objects without any material get the default so every exporter writes the same look
+    for (const o of objects) {
+      if (o.materials) o.materials = o.materials.map((m) => m ?? DEFAULT_MATERIAL);
+    }
+    let animations: ExportAnimation[] | undefined;
+    if (clip) {
+      const keys = new Set(objects.map((o) => o.key));
+      const channels = bakeClip(clip)
+        .filter((b) => keys.has(b.objectId))
+        .map((b) => ({
           objectKey: b.objectId,
           path: (b.channel === "position" ? "translation" : b.channel) as "translation" | "rotation" | "scale",
           times: b.times,
           values: b.values,
-        }))
-      : [];
-    const withAnim = channels.length > 0;
-    const objects = this.toExportObjects(opts.objectIds, { local: withAnim });
-    // Objects without any material get the default so every exporter writes
-    // the same look. The app menu passes defaultMaterial:false to preserve
-    // its pre-1.3.1 output for material-less objects byte for byte.
-    if (opts.defaultMaterial !== false) {
-      for (const o of objects) {
-        if (o.materials) o.materials = o.materials.map((m) => m ?? DEFAULT_MATERIAL);
-      }
+        }));
+      animations = [{ name: clip.name, channels }];
     }
-    const animations: ExportAnimation[] | undefined = withAnim && clip ? [{ name: clip.name, channels }] : undefined;
     return exportScene(format, objects, { baseName: opts.baseName, animations, rbxm: opts.rbxm, obj: opts.obj });
   }
 

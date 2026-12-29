@@ -664,21 +664,9 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       if (doc.objects.size === 0) return textResult("Error: the scene is empty", true);
       let files;
       try {
-        files = doc.exportAs(input.format, { objectIds: input.objectIds, clipId: input.clipId, rbxm: { mode: input.mode, texturePng: input.texturePng }, obj: { vertexColors: input.vertexColors, scale: input.scale } });
+        files = doc.exportAs(input.format, { objectIds: input.objectIds, clipId: input.clipId, rbxm: { mode: input.mode }, obj: { vertexColors: input.vertexColors, scale: input.scale } });
       } catch (e) {
         return textResult(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
-      }
-      // Estimate encoded size before base64 so an over-limit export (e.g. a
-      // large texturePng) is rejected without allocating the encoded copy.
-      const estimated = files.reduce(
-        (n, f) => n + (typeof f.data === "string" ? f.data.length : Math.ceil(f.data.length / 3) * 4),
-        0,
-      );
-      if (estimated > MAX_EXPORT_CHARS) {
-        return textResult(
-          `Error: export is about ${estimated} characters, over the ${MAX_EXPORT_CHARS} limit for a tool response. Export fewer objects (objectIds) or ask the user to export from the app.`,
-          true,
-        );
       }
       const encoded = files.map((f) =>
         typeof f.data === "string"
@@ -687,15 +675,15 @@ async function callTool(name: string, args: unknown, host: McpHost) {
       );
       const warnings: string[] = [];
       if (input.format === "obj" || input.format === "rbxm") {
-        const wanted = input.objectIds ? new Set(input.objectIds as string[]) : null;
-        const exportedSlots = [...doc.objects.values()]
-          .filter((o) => o.visible !== false && (!wanted || wanted.has(o.id)))
-          .flatMap((o) => o.slots);
-        const glassy = [...new Set(exportedSlots
-          .map((id) => (id ? doc.materials.get(id) : undefined))
-          .filter((m) => (m?.transmission ?? 0) > 0)
-          .map((m) => m!.name))];
+        const glassy = [...new Set([...doc.materials.values()].filter((m) => (m.transmission ?? 0) > 0).map((m) => m.name))];
         for (const n of glassy) warnings.push(`Material "${n}" uses transmission (glass-like); Roblox ignores it — set Transparency manually on the imported part.`);
+      }
+      const size = encoded.reduce((n, f) => n + f.data.length, 0);
+      if (size > MAX_EXPORT_CHARS) {
+        return textResult(
+          `Error: export is ${size} characters, over the ${MAX_EXPORT_CHARS} limit for a tool response. Export fewer objects (objectIds) or ask the user to export from the app.`,
+          true,
+        );
       }
       return textResult({ ok: true, files: encoded, ...(warnings.length ? { warnings } : {}) });
     }

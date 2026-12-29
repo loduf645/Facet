@@ -149,18 +149,6 @@ describe("MCP friction", () => {
     expect(res.uvCleared).toBe(true);
     expect(String(res.warning)).toContain("facet_unwrap_uv");
     expect(doc.objects.get(id)!.mesh.uvs).toBeNull();
-    // Smooth subdivide and decimate used to clear UVs silently.
-    doc.undo();
-    const smooth = run(doc, { type: "mesh.subdivide", id, smooth: true })!;
-    expect(smooth.uvCleared).toBe(true);
-    doc.undo();
-    const ball = run(doc, { type: "object.add", primitive: "sphere", segments: 24, rings: 12 })!.id;
-    run(doc, { type: "uv.unwrap", id: ball, method: "smart" });
-    const decimated = run(doc, { type: "mesh.decimate", id: ball, targetTriangles: 40 })!;
-    expect(decimated.uvCleared).toBe(true);
-    // A decimate that changes nothing must not warn.
-    const noop = run(doc, { type: "mesh.decimate", id, targetTriangles: 100 })!;
-    expect(noop.uvCleared).toBeUndefined();
   });
 
   it("extrude/inset/bevel report sideFaces; counts when includeSelectFaces is false", () => {

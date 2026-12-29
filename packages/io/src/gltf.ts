@@ -1,4 +1,4 @@
-import { DEFAULT_CREASE_ANGLE_DEG, EditMesh, buildIndexedTriangles, weldVertices, type Vec2 } from "@facet/core";
+import { EditMesh, buildIndexedTriangles, weldVertices, type Vec2 } from "@facet/core";
 import { ByteWriter, base64ToBytes, bytesToBase64, utf8Decode, utf8Encode } from "./bytes";
 import { encodePng } from "./png";
 import { safeName, type ExportAnimation, type ExportFile, type ExportMaterial, type ExportObject, type ImportResult, type ImportedMaterial, type ImportedObject } from "./types";
@@ -13,7 +13,7 @@ interface Built {
   bin: Uint8Array;
 }
 
-function build(objects: ExportObject[], opts: { animations?: ExportAnimation[] }): Built {
+function build(objects: ExportObject[], opts: { smooth?: boolean; animations?: ExportAnimation[] }): Built {
   const bin = new ByteWriter();
   const bufferViews: Record<string, unknown>[] = [];
   const accessors: Record<string, unknown>[] = [];
@@ -72,8 +72,7 @@ function build(objects: ExportObject[], opts: { animations?: ExportAnimation[] }
   };
 
   for (const obj of objects) {
-    // Same crease rule as the viewport, so the export shades like the app.
-    const t = buildIndexedTriangles(obj.mesh, { creaseAngleDeg: DEFAULT_CREASE_ANGLE_DEG, creaseGuide: obj.creaseGuide });
+    const t = buildIndexedTriangles(obj.mesh, { smooth: opts.smooth ?? false });
     if (t.indices.length === 0) continue;
 
     const vertexCount = t.positions.length / 3;
@@ -181,7 +180,7 @@ function build(objects: ExportObject[], opts: { animations?: ExportAnimation[] }
 }
 
 /** Binary glTF 2.0. Textures are embedded as PNG; UVs are flipped to glTF's top-left origin. */
-export function exportGlb(objects: ExportObject[], opts: { baseName?: string; animations?: ExportAnimation[] } = {}): ExportFile {
+export function exportGlb(objects: ExportObject[], opts: { baseName?: string; smooth?: boolean; animations?: ExportAnimation[] } = {}): ExportFile {
   const { json, bin } = build(objects, opts);
   const jsonBytes = utf8Encode(JSON.stringify(json));
   const jsonPadded = new ByteWriter().bytes(jsonBytes).align(4, 0x20).toBytes();
@@ -196,7 +195,7 @@ export function exportGlb(objects: ExportObject[], opts: { baseName?: string; an
 }
 
 /** Self-contained .gltf (buffer embedded as a base64 data URI). */
-export function exportGltf(objects: ExportObject[], opts: { baseName?: string; animations?: ExportAnimation[] } = {}): ExportFile {
+export function exportGltf(objects: ExportObject[], opts: { baseName?: string; smooth?: boolean; animations?: ExportAnimation[] } = {}): ExportFile {
   const { json, bin } = build(objects, opts);
   if (Array.isArray(json.buffers)) {
     (json.buffers as Record<string, unknown>[])[0].uri = `data:application/octet-stream;base64,${bytesToBase64(bin)}`;

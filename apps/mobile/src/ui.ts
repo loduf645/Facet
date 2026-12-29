@@ -1,5 +1,5 @@
-import { safeName, type ExportFormat } from "@facet/io";
-import { activeClip, clipKeysExported, commitTime, createClip, deleteKeyAtPlayhead, keySelected, pause, play, seek, selectedKeyTimes } from "./anim";
+import { exportScene, safeName, type ExportFormat } from "@facet/io";
+import { activeClip, commitTime, createClip, deleteKeyAtPlayhead, keySelected, pause, play, seek, selectedKeyTimes } from "./anim";
 import type { Command } from "@facet/protocol";
 import { app, edgeKeyOf, emit, onChange, onPose, redo, run, runBatch, select, selectedIds, selectedObject, setToastHandler, toast, undo, type Mode, type SculptKind, documentReplaced } from "./state";
 import { createSession, loadStoredSession, SyncClient } from "./sync";
@@ -876,15 +876,10 @@ function exportSheet(): void {
   }
   openSheet("Export", (body, close) => {
     let selectedOnly = false;
-    let includeAnim = true;
     let rbxmMode: "meshpart" | "wedges" = "meshpart";
     let studs = 3.5714;
     const only = h("input", { type: "checkbox", disabled: !app.selectedObject, "aria-label": "Selected object only" });
     only.addEventListener("change", () => { selectedOnly = only.checked; renderBody(); });
-    const active = activeClip();
-    const clip = active && active.tracks.some((t) => t.keys.length > 0) ? active : null;
-    const animToggle = h("input", { type: "checkbox", checked: true, "aria-label": "Include animation in GLB/glTF export" });
-    animToggle.addEventListener("change", () => { includeAnim = animToggle.checked; });
     const modeBtn = h("button", { class: "picker-btn", "aria-haspopup": "dialog", "aria-label": "RBXM mode", text: "MeshParts + OBJ to upload ▾", onclick: async () => {
       const v = await choiceDialog({ title: "RBXM mode", choices: [{ id: "meshpart", label: "MeshParts + OBJ to upload" }, { id: "wedges", label: "Wedge parts (experimental)" }] });
       if (v) { rbxmMode = v as typeof rbxmMode; modeBtn.textContent = (v === "wedges" ? "Wedge parts (experimental)" : "MeshParts + OBJ to upload") + " ▾"; }
@@ -898,14 +893,9 @@ function exportSheet(): void {
       }
       const ids = selectedOnly && app.selectedObject ? [app.selectedObject] : undefined;
       try {
-        // One export path for the menu and MCP: exportAs carries the active
-        // clip into GLB/glTF (and ignores it when it keys nothing exported).
-        const files = app.doc.exportAs(format, {
-          objectIds: ids,
+        const files = exportScene(format, app.doc.toExportObjects(ids), {
           baseName: safeName(project.name, "facet-scene"),
-          clipId: includeAnim && clip && app.doc.clips.has(clip.id) ? clip.id : undefined,
-          defaultMaterial: false,
-          rbxm: { mode: rbxmMode, studsPerUnit: studs, modelName: project.name, texturePng: true },
+          rbxm: { mode: rbxmMode, studsPerUnit: studs, modelName: project.name },
         });
         const where = await deliverFiles(files, `${project.name} (${format})`, { confirmOverwrite: true });
         close();
@@ -925,11 +915,6 @@ function exportSheet(): void {
       body.replaceChildren(
         h("p", { class: "muted", text: `${objs.length} object${objs.length === 1 ? "" : "s"} · ${totalTris.toLocaleString()} triangles${selectedOnly ? " (selected only)" : ""}${hiddenCount ? ` · ${hiddenCount} hidden (not exported)` : ""}` }),
         h("label", { class: "row" }, h("span", { text: app.selectedObject ? "Selected object only" : "Selected object only (no object selected)" }), only),
-        ...(clip && clipKeysExported(
-          clip,
-          objs.map((o) => ({ id: o.id, faceCount: o.mesh.faceCount, locked: o.locked, mirrorSourceId: o.mirrorOf?.sourceId })),
-          new Set([...app.doc.objects.values()].filter((o) => o.locked).map((o) => o.id)),
-        ) ? [h("label", { class: "row" }, h("span", { text: `Include animation "${clip.name}" (GLB/glTF)` }), animToggle)] : []),
         h("p", { class: "muted small", text: "OBJ: universal mesh, colours included · GLB: one glTF file with textures inside (best for most apps) · glTF: separate files · STL: 3D printing, no colour." }),
         h("div", { class: "grid" }, ...(["obj", "glb", "gltf", "stl"] as const).map((f) => btn(f === "gltf" ? "glTF" : f.toUpperCase(), () => void doExport(f)))),
         h("h3", { text: "Roblox (.rbxm)" }),

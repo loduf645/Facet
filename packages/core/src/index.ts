@@ -3,7 +3,6 @@ export * from "./mesh";
 export * from "./topology";
 export * from "./triangulate";
 export * from "./buffers";
-export * from "./crease";
 export * from "./primitives";
 export * from "./ops";
 export * from "./transform";

@@ -15,21 +15,11 @@ export interface ObjExportOptions {
   vertexColors?: boolean;
   /** Uniform scale applied to positions (e.g. 3.5714 for Roblox studs). */
   scale?: number;
-  /**
-   * Write a bare OBJ (positions + UVs, no mtllib/usemtl, no vertex colours,
-   * no .mtl/PNG companions). For the Roblox textured variant, where the PNG
-   * is uploaded separately and set as the MeshPart TextureID.
-   */
-  omitMaterialFiles?: boolean;
 }
 
 export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}): ExportFile[] {
   const baseName = safeName(opts.baseName ?? "facet-scene", "facet-scene");
-  const lines: string[] = opts.vertexColors
-    ? [`# Facet OBJ export (vertex colours)`]
-    : opts.omitMaterialFiles
-      ? [`# Facet OBJ export (textured: upload the companion PNG and set it as TextureID)`]
-      : [`# Facet OBJ export`, `mtllib ${baseName}.mtl`];
+  const lines: string[] = opts.vertexColors ? [`# Facet OBJ export (vertex colours)`] : [`# Facet OBJ export`, `mtllib ${baseName}.mtl`];
   if (opts.vertexColors) {
     const glassy = [...new Set(objects.flatMap((o) => (o.materials ?? []).filter((m) => (m?.transmission ?? 0) > 0).map((m) => m!.name)))];
     for (const name of glassy) {
@@ -133,8 +123,8 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
           matName = uniqueName(safeName(material?.name ?? `default_${matId}`));
           materialNames.set(material, matName);
         }
-        if (!opts.vertexColors && !opts.omitMaterialFiles) lines.push(`usemtl ${matName}`);
-        if (!opts.vertexColors && !opts.omitMaterialFiles && !writtenMaterials.has(matName)) {
+        if (!opts.vertexColors) lines.push(`usemtl ${matName}`);
+        if (!opts.vertexColors && !writtenMaterials.has(matName)) {
           writtenMaterials.add(matName);
           writeMaterial(mtl, files, matName, material, textureFiles, uniqueName);
         }
@@ -149,7 +139,7 @@ export function exportObj(objects: ExportObject[], opts: ObjExportOptions = {}):
   const objFile = { name: `${baseName}.obj`, mime: "model/obj", data: lines.join("\n") + "\n" };
   // Vertex-colour exports reference no MTL; returning an empty .mtl (and
   // texture PNGs nothing points at) is litter in the user's folder.
-  if (opts.vertexColors || opts.omitMaterialFiles) return [objFile];
+  if (opts.vertexColors) return [objFile];
   return [objFile, { name: `${baseName}.mtl`, mime: "text/plain", data: mtl.join("\n") + "\n" }, ...files];
 }
 

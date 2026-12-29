@@ -1,8 +1,7 @@
 import { EditMesh, buildIndexedTriangles, cross, dot, normalize, sub, type Vec3 } from "@facet/core";
 import { ByteWriter, utf8Decode, utf8Encode } from "./bytes";
 import { exportObj } from "./obj";
-import { encodePng } from "./png";
-import { safeName, type ExportFile, type ExportMaterial, type ExportObject, type ImportResult } from "./types";
+import { safeName, type ExportFile, type ExportObject, type ImportResult } from "./types";
 
 /**
  * Roblox binary model (.rbxm) support.
@@ -317,64 +316,6 @@ export interface RbxmExportOptions {
   /** Wedge mode safety cap (each triangle becomes two parts). */
   maxTriangles?: number;
   baseName?: string;
-  /**
-   * MeshPart mode only: also write `<name>-textured.obj` (UVs, no vertex
-   * colours) + `<name>-texture.png` for objects whose faces all use one
-   * textured material, so paint detail survives via MeshPart TextureID
-   * instead of per-vertex colours. Additive: the vertex-colour companion
-   * is unchanged. Off by default because the PNG is uncompressed and can
-   * blow size-capped transports (the MCP export limit); the app enables it.
-   */
-  texturePng?: boolean;
-}
-
-/**
- * The single textured material every face uses, or why the textured variant
- * cannot represent this object (one MeshPart has exactly one TextureID).
- */
-function texturedVariantMaterial(obj: ExportObject): { material?: ExportMaterial; reason?: string } {
-  const used = new Set<ExportMaterial | undefined>();
-  for (const matId of obj.mesh.materialIds) used.add(obj.materials?.[matId ?? 0]);
-  const textured = [...used].filter((m): m is ExportMaterial => !!m?.texture);
-  if (textured.length === 0) return {};
-  if (!obj.mesh.uvs) return { reason: "it has a texture but no UVs" };
-  // Slots sharing one texture and base colour (e.g. after a boolean merge
-  // split one material into two slots) still fit a single TextureID.
-  const first = textured[0];
-  const samePaint = (m: ExportMaterial | undefined) =>
-    !!m?.texture && m.texture === first.texture && m.baseColor.every((c, i) => c === first.baseColor[i]);
-  if (![...used].every(samePaint)) {
-    return { reason: "it uses more than one texture/material, and a MeshPart has one TextureID" };
-  }
-  return { material: first };
-}
-
-/**
- * Paint composited over white × base colour, opaque — the same colour math
- * as the vertex-colour bake and glTF (the viewport itself shows textured
- * materials untinted). Capped at 2048px per side: the PNG encoder is
- * uncompressed, so a 4096² paint texture would add ~64 MB to one export.
- */
-function compositeTexturePng(material: ExportMaterial): Uint8Array {
-  const tex = material.texture!;
-  const scale = Math.min(1, 2048 / Math.max(tex.width, tex.height));
-  const width = Math.max(1, Math.round(tex.width * scale));
-  const height = Math.max(1, Math.round(tex.height * scale));
-  const out = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) {
-    const sy = Math.min(tex.height - 1, Math.floor(y / scale));
-    for (let x = 0; x < width; x++) {
-      const sx = Math.min(tex.width - 1, Math.floor(x / scale));
-      const src = (sy * tex.width + sx) * 4;
-      const dst = (y * width + x) * 4;
-      const alpha = (tex.pixels[src + 3] ?? 255) / 255;
-      for (let c = 0; c < 3; c++) {
-        out[dst + c] = ((tex.pixels[src + c] * alpha + 255 * (1 - alpha)) / 255) * material.baseColor[c] * 255;
-      }
-      out[dst + 3] = 255;
-    }
-  }
-  return encodePng(width, height, out);
 }
 
 const PLASTIC_SMOOTH = 272;
@@ -397,12 +338,8 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
     ["TopSurface", "BottomSurface", "LeftSurface", "RightSurface", "FrontSurface", "BackSurface"].map((n) => [n, { t: "enum", v: 0 } as PropValue]),
   );
 
-  const texturedNotes: string[] = [];
   if (mode === "meshpart") {
     const usedNames = new Set<string>();
-    // Identical paint (same texture object + base colour) is written once
-    // and shared by every object using it instead of duplicated per object.
-    const sharedPng = new Map<object, Map<string, string>>();
     for (const obj of objects) {
       if (obj.mesh.faceCount === 0) continue;
       const { min, max } = obj.mesh.bounds();
@@ -413,23 +350,14 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
         Math.max((max[2] - min[2]) * s, 0.001),
       ];
       // Two objects with the same name must not overwrite each other's
-      // companion OBJ in the delivered file set. Variant names are only
-      // reserved when a variant will actually be written.
-      const variant = opts.texturePng ? texturedVariantMaterial(obj) : {};
+      // companion OBJ in the delivered file set.
       let name = safeName(obj.name);
-      const taken = (candidate: string) =>
-        usedNames.has(candidate) ||
-        (!!variant.material && (usedNames.has(`${candidate}-textured`) || usedNames.has(`${candidate}-texture`)));
-      if (taken(name)) {
+      if (usedNames.has(name)) {
         let n = 2;
-        while (taken(`${name}_${n}`)) n++;
+        while (usedNames.has(`${name}_${n}`)) n++;
         name = `${name}_${n}`;
       }
       usedNames.add(name);
-      if (variant.material) {
-        usedNames.add(`${name}-textured`);
-        usedNames.add(`${name}-texture`);
-      }
       instances.push({
         cls: "MeshPart",
         parent: 0,
@@ -438,7 +366,7 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
           CFrame: { t: "cframe", v: { pos: [center[0] * s, center[1] * s, center[2] * s], rot: IDENTITY_ROT } },
           Size: { t: "vec3", v: size },
           InitialSize: { t: "vec3", v: size },
-          MeshId: { t: "string", v: opts.meshIds?.[name] ?? opts.meshIds?.[obj.name] ?? "" },
+          MeshId: { t: "string", v: opts.meshIds?.[obj.name] ?? opts.meshIds?.[name] ?? "" },
           Color3uint8: { t: "color3u8", v: partColor(obj, obj.mesh.materialIds[0] ?? 0) },
           Anchored: { t: "bool", v: true },
           Material: { t: "enum", v: PLASTIC_SMOOTH },
@@ -453,26 +381,6 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
       // call used to drop materials, so painted models arrived grey).
       const objFile = exportObj([{ name, mesh: local, materials: obj.materials }], { baseName: name, vertexColors: true }).find((f) => f.name.endsWith(".obj"))!;
       files.push({ ...objFile, name: `${name}.obj` });
-      if (opts.texturePng) {
-        const { material, reason } = variant;
-        const noteName = obj.name.replace(/[\r\n]+/g, " ");
-        if (material?.texture) {
-          const variant = exportObj([{ name, mesh: local, materials: obj.materials }], { baseName: `${name}-textured`, omitMaterialFiles: true })[0];
-          files.push({ ...variant, name: `${name}-textured.obj` });
-          const byBase = sharedPng.get(material.texture) ?? new Map<string, string>();
-          sharedPng.set(material.texture, byBase);
-          const baseKey = material.baseColor.join(",");
-          let pngName = byBase.get(baseKey);
-          if (!pngName) {
-            pngName = `${name}-texture.png`;
-            byBase.set(baseKey, pngName);
-            files.push({ name: pngName, mime: "image/png", data: compositeTexturePng(material) });
-          }
-          texturedNotes.push(`- "${noteName}" (MeshPart ${name}.obj): textured variant ${name}-textured.obj + ${pngName} (full paint detail).`);
-        } else if (reason) {
-          texturedNotes.push(`- "${noteName}" (MeshPart ${name}.obj): no textured variant because ${reason}; its plain ${name}.obj carries the colours per vertex.`);
-        }
-      }
     }
   } else {
     const maxTriangles = opts.maxTriangles ?? 5000;
@@ -524,17 +432,9 @@ export function exportRbxm(objects: ExportObject[], opts: RbxmExportOptions = {}
       data:
         transmissionWarning +
         "MeshPart mode: the .rbxm MeshParts have empty MeshId, so Studio shows bounding boxes until you:\n" +
-        "1. Upload each object's .obj via Asset Manager / 3D Importer and note its asset id. (If a textured variant is listed below for an object, upload only ONE of its two .obj files — see Paint detail.)\n" +
+        "1. Upload each .obj via Asset Manager / 3D Importer and note its asset id.\n" +
         "2. Import the .rbxm, select each MeshPart, set MeshId = rbxassetid://<id of the matching .obj>.\n" +
         "3. Do not change Size (it matches InitialSize).\n" +
-        (texturedNotes.length > 0
-          ? "\nPaint detail (optional, per object below): the plain .obj carries colours per vertex, so fine paint detail can blur on low-poly meshes. Where a textured variant is listed, you can instead:\n" +
-            "1. Upload the -textured.obj (not the plain .obj) and set MeshId to its asset id.\n" +
-            "2. Upload the -texture.png as an image asset and set the MeshPart TextureID = rbxassetid://<image id>.\n" +
-            "3. Set the MeshPart Color to white (255, 255, 255) so it does not tint the texture.\n" +
-            "Note: the PNG is opaque paint only; material transparency and emissive do not travel with it (set Transparency manually if needed).\n" +
-            texturedNotes.join("\n") + "\n"
-          : "") +
         "Tip: wedges mode needs no upload but approximates triangles with parts.\n",
     });
   } else if (transmissionWarning) {
