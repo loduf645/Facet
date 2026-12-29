@@ -1,3 +1,4 @@
+import { creaseCornerNormal, vertexFaceAdjacency } from "./crease";
 import type { EditMesh } from "./mesh";
 import { triangulatePolygon } from "./triangulate";
 
@@ -59,9 +60,23 @@ export interface IndexedTriangles {
   triangleMaterial: Uint32Array;
 }
 
-export function buildIndexedTriangles(mesh: EditMesh, opts: { smooth?: boolean } = {}): IndexedTriangles {
+export function buildIndexedTriangles(
+  mesh: EditMesh,
+  opts: { smooth?: boolean; creaseAngleDeg?: number; creaseGuide?: EditMesh } = {},
+): IndexedTriangles {
   const smooth = opts.smooth ?? false;
   const vertexNormals = smooth ? mesh.vertexNormals() : null;
+  // Crease mode: corner normals averaged across faces meeting within the
+  // angle (the viewport rule), shared only where vertex, UV and the resulting
+  // normal all agree — sharp edges keep separate corners. `creaseGuide`
+  // (the pre-bake local mesh) decides smooth-vs-sharp grouping so baked
+  // non-uniform scale cannot flip the viewport's decision.
+  const creaseCos = opts.creaseAngleDeg !== undefined ? Math.cos((opts.creaseAngleDeg * Math.PI) / 180) : null;
+  const creaseFaceNormals = creaseCos !== null ? mesh.faces.map((_, f) => mesh.faceNormal(f)) : null;
+  const guide = opts.creaseGuide && opts.creaseGuide.faces.length === mesh.faces.length ? opts.creaseGuide : null;
+  const creaseGroupNormals = creaseCos !== null && guide ? guide.faces.map((_, f) => guide.faceNormal(f)) : undefined;
+  const creaseAdj = creaseCos !== null ? vertexFaceAdjacency(mesh) : null;
+  const creaseCache = new Map<number, [number, number, number]>();
   const lookup = new Map<string, number>();
   const pos: number[] = [];
   const nor: number[] = [];
@@ -78,15 +93,23 @@ export function buildIndexedTriangles(mesh: EditMesh, opts: { smooth?: boolean }
     const cornerIndex = (c: number): number => {
       const v = face[c];
       const u = faceUv ? faceUv[c] : null;
-      const key = vertexNormals
-        ? `${v}|${u ? `${u[0]},${u[1]}` : ""}`
-        : `${f}|${v}`; // flat shading: never share vertices across faces
+      let creaseNormal: [number, number, number] | null = null;
+      if (creaseCos !== null && creaseFaceNormals && creaseAdj) {
+        const cacheKey = v * mesh.faces.length + f;
+        creaseNormal = creaseCache.get(cacheKey) ?? creaseCornerNormal(creaseFaceNormals, creaseAdj, v, f, creaseCos, creaseGroupNormals);
+        creaseCache.set(cacheKey, creaseNormal);
+      }
+      const key = creaseNormal
+        ? `${v}|${u ? `${u[0]},${u[1]}` : ""}|${creaseNormal.map((x) => Math.round(x * 1e5)).join(",")}`
+        : vertexNormals
+          ? `${v}|${u ? `${u[0]},${u[1]}` : ""}`
+          : `${f}|${v}`; // flat shading: never share vertices across faces
       const existing = lookup.get(key);
       if (existing !== undefined) return existing;
       const index = pos.length / 3;
       const p = corners[c];
       pos.push(p[0], p[1], p[2]);
-      const n = vertexNormals ? vertexNormals[v] : faceNormal!;
+      const n = creaseNormal ?? (vertexNormals ? vertexNormals[v] : faceNormal!);
       nor.push(n[0], n[1], n[2]);
       if (u) uv.push(u[0], u[1]);
       lookup.set(key, index);

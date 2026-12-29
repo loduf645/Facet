@@ -226,6 +226,7 @@ export const readToolSchemas = {
     objectIds: z.array(z.string()).optional().describe("Limit to these objects (default: all)"),
     clipId: z.string().min(1).max(64).optional().describe("glb/gltf only: include this animation clip"),
     mode: z.enum(["meshpart", "wedges"]).optional().describe("rbxm only: meshpart (default, +OBJ companions) or wedges (visible without upload)"),
+    texturePng: z.boolean().optional().describe("rbxm meshpart only: also write -textured.obj + -texture.png per single-texture object for MeshPart TextureID (full paint detail). Off by default: PNGs are uncompressed and can exceed the export size limit"),
     vertexColors: z.boolean().optional().describe("obj only: bake material colours as vertex colours (Roblox 3D Importer reads these, ignores MTL)"),
     scale: z.number().positive().max(10000).optional().describe("obj only: uniform scale for positions (3.5714 = Roblox studs)"),
   }),

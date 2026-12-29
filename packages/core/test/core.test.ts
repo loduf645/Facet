@@ -341,6 +341,67 @@ describe("triangulation and buffers", () => {
     expect(flat.positions.length).toBe(24 * 3);
   });
 
+  it("crease normals keep cube edges sharp and blend sphere faces", () => {
+    const cube = buildIndexedTriangles(createCube(1), { creaseAngleDeg: 40 });
+    expect(cube.positions.length).toBe(24 * 3);
+    for (let i = 0; i < cube.normals.length; i += 3) {
+      const comps = [Math.abs(cube.normals[i]), Math.abs(cube.normals[i + 1]), Math.abs(cube.normals[i + 2])].sort((a, b) => b - a);
+      expect(comps[0]).toBeCloseTo(1, 5);
+      expect(comps[1]).toBeCloseTo(0, 5);
+    }
+    const sphereMesh = createUVSphere(1, 24, 16);
+    const sphere = buildIndexedTriangles(sphereMesh, { creaseAngleDeg: 40 });
+    const sphereFlat = buildIndexedTriangles(sphereMesh, { smooth: false });
+    // Crease sharing merges corners across shallow faces; flat never shares.
+    expect(sphere.positions.length).toBeLessThan(sphereFlat.positions.length / 2);
+    // Blended corner normals point roughly radially, unlike flat face normals.
+    let radial = 0;
+    for (let i = 0; i < sphere.positions.length; i += 3) {
+      const p = [sphere.positions[i], sphere.positions[i + 1], sphere.positions[i + 2]];
+      const len = Math.hypot(...p);
+      if (len < 0.5) continue;
+      const dot = (sphere.normals[i] * p[0] + sphere.normals[i + 1] * p[1] + sphere.normals[i + 2] * p[2]) / len;
+      if (dot > 0.98) radial++;
+    }
+    expect(radial).toBeGreaterThan(sphere.positions.length / 6);
+    // Cylinder: side blends, caps stay sharp against the side.
+    const cyl = buildIndexedTriangles(createCylinder(0.5, 1, 24), { creaseAngleDeg: 40 });
+    let blendedSide = false;
+    let sharpCap = false;
+    for (let i = 0; i < cyl.normals.length; i += 3) {
+      const [nx, ny, nz] = [cyl.normals[i], cyl.normals[i + 1], cyl.normals[i + 2]];
+      if (Math.abs(ny) < 0.1 && Math.abs(nx) > 0.05 && Math.abs(nz) > 0.05) blendedSide = true;
+      if (Math.abs(Math.abs(ny) - 1) < 1e-5) sharpCap = true;
+    }
+    expect(blendedSide).toBe(true);
+    expect(sharpCap).toBe(true);
+    // Radial assert must fail flat shading too (flat min dot is ~0.987).
+    for (let i = 0; i < sphere.positions.length; i += 3) {
+      const p = [sphere.positions[i], sphere.positions[i + 1], sphere.positions[i + 2]];
+      const len = Math.hypot(...p);
+      if (len < 0.5) continue;
+      const dot = (sphere.normals[i] * p[0] + sphere.normals[i + 1] * p[1] + sphere.normals[i + 2] * p[2]) / len;
+      expect(dot).toBeGreaterThan(0.999);
+    }
+  });
+
+  it("crease grouping follows the guide mesh and degenerate faces get a unit normal", () => {
+    const local = createUVSphere(1, 24, 16);
+    const baked = local.clone();
+    baked.positions = baked.positions.map((p) => [p[0], p[1] * 0.2, p[2]] as Vec3);
+    const plain = buildIndexedTriangles(local, { creaseAngleDeg: 40 });
+    const guided = buildIndexedTriangles(baked, { creaseAngleDeg: 40, creaseGuide: local });
+    expect(guided.positions.length).toBe(plain.positions.length);
+    const degenerate = new EditMesh(
+      [[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 1, 0]],
+      [[0, 1, 2], [0, 1, 3]],
+    );
+    const out = buildIndexedTriangles(degenerate, { creaseAngleDeg: 40 });
+    for (let i = 0; i < out.normals.length; i += 3) {
+      expect(Math.hypot(out.normals[i], out.normals[i + 1], out.normals[i + 2])).toBeCloseTo(1, 5);
+    }
+  });
+
   it("round-trips through JSON", () => {
     const cube = createCube(2);
     const copy = EditMesh.fromJSON(JSON.parse(JSON.stringify(cube.toJSON())));

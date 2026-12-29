@@ -108,6 +108,22 @@ describe("batch B tools", () => {
     }
   });
 
+  it("facet_export texturePng is opt-in: off by default, forwarded when set", async () => {
+    const host = hostWith(async () => ({}));
+    const doc = host.doc();
+    doc.execute({ type: "texture.create", width: 8, height: 8, checker: true } as never);
+    doc.execute({ type: "material.create", name: "Skin" } as never);
+    doc.execute({ type: "material.setTexture", materialId: "m1", textureId: "t1" } as never);
+    doc.execute({ type: "material.assign", objectId: "o1", materialId: "m1" } as never);
+    const names = async (args: unknown) => {
+      const res = await call("facet_export", args, host);
+      const result = res?.result as { content: { text: string }[] };
+      return (JSON.parse(result.content[0].text) as { files: { name: string }[] }).files.map((f) => f.name);
+    };
+    expect((await names({ format: "rbxm", mode: "meshpart" })).some((n) => n.endsWith("-texture.png"))).toBe(false);
+    expect((await names({ format: "rbxm", mode: "meshpart", texturePng: true })).some((n) => n.endsWith("-texture.png"))).toBe(true);
+  });
+
   it("facet_get_changes and facet_snapshot pass through to host", async () => {
     const host = hostWith(async () => ({}));
     const res = await call("facet_get_changes", { sinceRev: 2 }, host);

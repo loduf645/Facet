@@ -1,5 +1,19 @@
 # Changelog
 
+## Belum dirilis — kandidat 1.3.1
+
+- Ekspor GLB/glTF dari menu aplikasi kini menyertakan animasi klip aktif
+  (bisa dimatikan di sheet Export); sebelumnya hanya ekspor lewat AI agent
+  yang membawa animasi.
+- Model hasil ekspor GLB/glTF kini sehalus di aplikasi: bola dan silinder
+  tidak lagi tampak bersegi, rusuk kubus tetap tajam.
+- Ekspor Roblox mode MeshPart menyertakan varian tekstur (`-textured.obj` +
+  `-texture.png`) untuk objek ber-UV yang semua sisinya memakai satu
+  tekstur, agar detail cat utuh lewat TextureID; jalur warna per titik
+  yang lama tetap ada. Langkahnya ada di README-roblox.txt hasil ekspor.
+- Decimate dan Smooth kini memberi tahu bila UV terhapus, sama seperti
+  edit topologi lain.
+
 ## 1.3.0 — Desember 2026
 
 Stabilisasi + kenyamanan: karyamu lebih aman di sesi AI, dan layar

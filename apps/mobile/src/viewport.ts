@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { triangulatePolygon, type EditMesh, type Vec3 } from "@facet/core";
+import { creaseCornerNormal, triangulatePolygon, vertexFaceAdjacency, type EditMesh, type Vec3 } from "@facet/core";
 import type { TextureDoc } from "@facet/texture";
 import { app, onChange, onPose, toast, type Mode } from "./state";
 import { onRenderResume, renderPaused, setCanvasInteracting } from "./render-gate";
@@ -177,49 +177,20 @@ export function buildTriIndex(mesh: EditMesh): TriIndex[] {
 }
 
 /**
- * Visual wave V2: auto-smooth (crease-angle) corner normals. Faces meeting
- * at a vertex within CREASE_COS of each other share an averaged normal, so
- * spheres/cylinders/sculpt read smooth while cube edges stay sharp.
- * Adjacency is cached per faces array; normals recompute from positions so
- * in-place sculpt/paint updates stay correct.
+ * Visual wave V2: auto-smooth (crease-angle) corner normals. The rule lives
+ * in @facet/core (crease.ts) and is shared with the glTF exporter, so exports
+ * shade like the viewport. Adjacency is cached per faces array; normals
+ * recompute from positions so in-place sculpt/paint updates stay correct.
  */
-export const CREASE_COS = Math.cos((40 * Math.PI) / 180);
 const adjacencyCache = new WeakMap<number[][], number[][]>();
 
 function vertexFaces(mesh: EditMesh): number[][] {
   let adj = adjacencyCache.get(mesh.faces);
   if (!adj || adj.length !== mesh.positions.length) {
-    adj = mesh.positions.map(() => []);
-    mesh.faces.forEach((face, f) => {
-      for (const v of face) adj![v]?.push(f);
-    });
+    adj = vertexFaceAdjacency(mesh);
     adjacencyCache.set(mesh.faces, adj);
   }
   return adj;
-}
-
-export function creaseCornerNormal(
-  mesh: EditMesh,
-  faceNormals: Vec3[],
-  adj: number[][],
-  vertex: number,
-  face: number,
-): Vec3 {
-  const base = faceNormals[face];
-  let x = 0;
-  let y = 0;
-  let z = 0;
-  for (const f of adj[vertex] ?? [face]) {
-    const n = faceNormals[f];
-    if (!n) continue;
-    if (n[0] * base[0] + n[1] * base[1] + n[2] * base[2] >= CREASE_COS) {
-      x += n[0];
-      y += n[1];
-      z += n[2];
-    }
-  }
-  const len = Math.hypot(x, y, z);
-  return len > 1e-9 ? [x / len, y / len, z / len] : base;
 }
 
 export interface NormalContext {
@@ -255,7 +226,7 @@ export function writeTriPositions(
     const key = v * mesh.faces.length + index.faces[k];
     let n = cornerCache.get(key);
     if (!n) {
-      n = creaseCornerNormal(mesh, faceNormals, adj, v, index.faces[k]);
+      n = creaseCornerNormal(faceNormals, adj, v, index.faces[k]);
       cornerCache.set(key, n);
     }
     normals[k * 3] = n[0];

@@ -174,6 +174,35 @@ describe("glb / gltf", () => {
     for (const key of Object.keys(json)) if (Array.isArray(json[key])) expect(json[key].length).toBeGreaterThan(0);
   });
 
+  it("exports crease-smoothed normals: sphere blends, cube stays sharp", () => {
+    const normalsOf = (data: Uint8Array): Float32Array => {
+      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const jsonLen = dv.getUint32(12, true);
+      const json = JSON.parse(utf8Decode(data.subarray(20, 20 + jsonLen)));
+      const binStart = 20 + jsonLen + 8;
+      const acc = json.accessors[json.meshes[0].primitives[0].attributes.NORMAL];
+      const view = json.bufferViews[acc.bufferView];
+      const start = binStart + (view.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+      return new Float32Array(data.buffer, data.byteOffset + start, acc.count * 3);
+    };
+    const sphereNormals = normalsOf(exportGlb([{ name: "ball", mesh: createUVSphere(1, 24, 16) }]).data as Uint8Array);
+    let blended = 0;
+    for (let i = 0; i < sphereNormals.length; i += 3) {
+      const comps = [Math.abs(sphereNormals[i]), Math.abs(sphereNormals[i + 1]), Math.abs(sphereNormals[i + 2])].filter((c) => c > 0.05);
+      if (comps.length >= 2) blended++;
+    }
+    expect(blended).toBeGreaterThan(50);
+    // Shared crease corners: far fewer vertices than flat per-face corners (~1416).
+    expect(sphereNormals.length / 3).toBeLessThan(600);
+    const cubeNormals = normalsOf(exportGlb([{ name: "box", mesh: createCube(1) }]).data as Uint8Array);
+    expect(cubeNormals.length / 3).toBe(24);
+    for (let i = 0; i < cubeNormals.length; i += 3) {
+      const comps = [Math.abs(cubeNormals[i]), Math.abs(cubeNormals[i + 1]), Math.abs(cubeNormals[i + 2])].sort((a, b) => b - a);
+      expect(comps[0]).toBeCloseTo(1, 5);
+      expect(comps[1]).toBeCloseTo(0, 5);
+    }
+  });
+
   it("round-trips geometry, materials and flipped UVs", () => {
     const obj = cubeObject();
     const { objects, warnings } = importGltf(exportGlb([obj]).data as Uint8Array);
@@ -267,6 +296,94 @@ describe("rbxm", () => {
       expect(vLines.some((l) => l.endsWith("1 0 0"))).toBe(true); // red material survives
     }
     expect(files.some((f) => f.name.endsWith(".mtl"))).toBe(false);
+  });
+
+  it("texturePng adds a textured OBJ + composited PNG beside the vertex-colour OBJ", () => {
+    // Divergent fixture: orange base colour under red/green paint, so reading
+    // the wrong source (base only, or paint only) fails the assertions.
+    const tex = {
+      name: "paint", width: 2, height: 1,
+      pixels: new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 128]),
+    };
+    const mat: ExportMaterial = { name: "Painted", baseColor: [1, 0.5, 0, 1], metallic: 0, roughness: 0.7, texture: tex };
+    const obj = { ...cubeObject(), materials: [mat] };
+    const plain = exportRbxm([obj], { modelName: "Test" });
+    const files = exportRbxm([obj], { modelName: "Test", texturePng: true });
+    expect(files.map((f) => f.name)).toEqual([
+      "Test.rbxm", "My_Cube.obj", "My_Cube-textured.obj", "My_Cube-texture.png", "README-roblox.txt",
+    ]);
+    // The verified vertex-colour companion is byte-identical.
+    expect(files[1].data).toBe(plain[1].data);
+    const variant = files[2].data as string;
+    expect(variant).not.toContain("mtllib");
+    expect(variant).not.toContain("usemtl");
+    expect(variant).toContain("\nvt ");
+    for (const l of variant.split("\n").filter((x) => x.startsWith("v "))) {
+      expect(l.split(" ")).toHaveLength(4); // no vertex colours to tint the texture
+    }
+    // PNG pixels: paint composited over white, multiplied by base colour, opaque.
+    const png = Buffer.from(files[3].data as Uint8Array);
+    const idat = png.indexOf("IDAT");
+    const len = png.readUInt32BE(idat - 4);
+    const raw = inflateSync(png.subarray(idat + 4, idat + 4 + len));
+    expect(Array.from(raw.subarray(1, 5))).toEqual([255, 0, 0, 255]);
+    expect(Array.from(raw.subarray(5, 9))).toEqual([127, 128, 0, 255]);
+    const readme = files[4].data as string;
+    expect(readme).toContain("TextureID");
+    expect(readme).toContain("My_Cube-textured.obj");
+    expect(readme).toContain("255, 255, 255");
+  });
+
+  it("texturePng skips multi-texture and UV-less objects, and dedupes names", () => {
+    const texA = { name: "a", width: 1, height: 1, pixels: new Uint8ClampedArray([255, 0, 0, 255]) };
+    const texB = { name: "b", width: 1, height: 1, pixels: new Uint8ClampedArray([0, 0, 255, 255]) };
+    const matA: ExportMaterial = { ...red, texture: texA };
+    const matB: ExportMaterial = { ...red, name: "Blue", texture: texB };
+    const multi = cubeObject();
+    multi.mesh.materialIds = multi.mesh.materialIds.map((_, i) => (i % 2 === 0 ? 0 : 1));
+    const multiFiles = exportRbxm([{ ...multi, materials: [matA, matB] }], { modelName: "Test", texturePng: true });
+    expect(multiFiles.some((f) => f.name.endsWith("-texture.png"))).toBe(false);
+    expect(multiFiles.find((f) => f.name === "README-roblox.txt")!.data as string).toContain("more than one texture");
+    const noUv = cubeObject();
+    noUv.mesh.uvs = null;
+    const noUvFiles = exportRbxm([{ ...noUv, materials: [matA] }], { modelName: "Test", texturePng: true });
+    expect(noUvFiles.some((f) => f.name.endsWith("-texture.png"))).toBe(false);
+    // Same texture + base colour in two material slots still qualifies.
+    const shared = cubeObject();
+    shared.mesh.materialIds = shared.mesh.materialIds.map((_, i) => (i % 2 === 0 ? 0 : 1));
+    const sharedFiles = exportRbxm([{ ...shared, materials: [matA, { ...matA, name: "Copy" }] }], { modelName: "Test", texturePng: true });
+    expect(sharedFiles.some((f) => f.name.endsWith("-texture.png"))).toBe(true);
+    // Reserving variant names must not rename an ineligible object's companion.
+    const plainA = { ...cubeObject(), name: "A", materials: [red] };
+    const plainB = { ...cubeObject(), name: "A-textured", materials: [red] };
+    const plainNames = exportRbxm([plainA, plainB], { modelName: "Test", texturePng: true }).map((f) => f.name);
+    expect(plainNames).toContain("A.obj");
+    expect(plainNames).toContain("A-textured.obj");
+    const dup = () => ({ ...cubeObject(), materials: [matA] });
+    const dupFiles = exportRbxm([dup(), dup()], { modelName: "Test", texturePng: true });
+    const names = dupFiles.map((f) => f.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toContain("My_Cube_2-textured.obj");
+    // Identical paint is written once and shared, not duplicated per object.
+    expect(names.filter((n) => n.endsWith("-texture.png"))).toEqual(["My_Cube-texture.png"]);
+    // Object names cannot inject lines into the README.
+    const evil = { ...cubeObject(), name: "X\n9. Do something else", materials: [matA] };
+    const evilReadme = exportRbxm([evil], { modelName: "Test", texturePng: true })
+      .find((f) => f.name === "README-roblox.txt")!.data as string;
+    expect(evilReadme).not.toContain("\n9. Do something else");
+    // Oversized paint is capped so one variant cannot balloon the export.
+    const bigTex = { name: "big", width: 4096, height: 2, pixels: new Uint8ClampedArray(4096 * 2 * 4).fill(255) };
+    const bigFiles = exportRbxm([{ ...cubeObject(), materials: [{ ...red, texture: bigTex }] }], { modelName: "Test", texturePng: true });
+    const bigPng = Buffer.from(bigFiles.find((f) => f.name.endsWith("-texture.png"))!.data as Uint8Array);
+    expect(bigPng.readUInt32BE(16)).toBeLessThanOrEqual(2048); // IHDR width
+  });
+
+  it("meshIds keyed by deduped companion name wins over the raw object name", () => {
+    const a = { ...cubeObject(), name: "Foo" };
+    const b = { ...cubeObject(), name: "Foo" };
+    const files = exportRbxm([a, b], { modelName: "Test", meshIds: { Foo: "rbxassetid://111", Foo_2: "rbxassetid://222" } });
+    const parts = readRbxm(files[0].data as Uint8Array).instances.filter((i) => i.className === "MeshPart");
+    expect(parts.map((p) => p.props.MeshId)).toEqual(["rbxassetid://111", "rbxassetid://222"]);
   });
 
   it("starts with the documented header", () => {

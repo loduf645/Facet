@@ -12,6 +12,26 @@ export function activeClip(): Clip | null {
   return first ?? null;
 }
 
+/**
+ * Whether the export sheet should offer the animation toggle: the clip must
+ * key at least one object that will actually be exported (visible, non-empty,
+ * unlocked), directly or through a live mirror copy of a keyed source.
+ */
+export function clipKeysExported(
+  clip: Clip | null,
+  objects: { id: string; faceCount: number; locked?: boolean; mirrorSourceId?: string }[],
+  lockedIds: ReadonlySet<string> = new Set(),
+): boolean {
+  if (!clip) return false;
+  const keyed = new Set(clip.tracks.filter((t) => t.keys.length > 0).map((t) => t.objectId));
+  return objects.some(
+    (o) =>
+      o.faceCount > 0 &&
+      ((keyed.has(o.id) && !o.locked) ||
+        (o.mirrorSourceId !== undefined && keyed.has(o.mirrorSourceId) && !lockedIds.has(o.mirrorSourceId))),
+  );
+}
+
 export function createClip(): void {
   const res = run({ type: "anim.createClip" });
   if (res.ok) {

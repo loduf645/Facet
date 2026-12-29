@@ -364,4 +364,100 @@ describe("animation", () => {
     // and importing our own animated file still works
     expect(importGltf(data).objects).toHaveLength(1);
   });
+
+  it("exports animation to .gltf too, not only .glb", () => {
+    const { doc, id, clip } = animDoc();
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 0, value: [0, 0, 0] });
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 2, value: [4, 0, 0] });
+    const [file] = doc.exportAs("gltf", { clipId: clip });
+    const json = JSON.parse(file.data as string);
+    expect(json.animations).toHaveLength(1);
+    expect(json.animations[0].name).toBe("Spin");
+  });
+
+  it("a clip with no keys on the exported objects exports static and baked", () => {
+    const { doc, id, clip } = animDoc();
+    run(doc, { type: "object.transform", id, position: [5, 0, 0] });
+    const [file] = doc.exportAs("glb", { clipId: clip });
+    const data = file.data as Uint8Array;
+    const jsonLen = new DataView(data.buffer, data.byteOffset).getUint32(12, true);
+    const json = JSON.parse(utf8Decode(data.subarray(20, 20 + jsonLen)));
+    expect(json.animations).toBeUndefined();
+    // baked: the node carries no transform, the mesh positions do
+    expect(json.nodes[0].translation).toBeUndefined();
+    const posAccessor = json.accessors[json.meshes[0].primitives[0].attributes.POSITION];
+    expect(posAccessor.max[0]).toBeGreaterThan(5);
+  });
+
+  it("a clip keying only an empty-mesh object still exports static and baked", () => {
+    const { doc, id, clip } = animDoc();
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 0, value: [0, 0, 0] });
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 2, value: [4, 0, 0] });
+    const faces = doc.objects.get(id)!.mesh.faces.map((_, i) => i);
+    run(doc, { type: "mesh.deleteFaces", id, faces });
+    const other = run(doc, { type: "object.add", primitive: "cube", size: 2 })!.id as string;
+    run(doc, { type: "object.transform", id: other, position: [5, 0, 0] });
+    const [file] = doc.exportAs("glb", { clipId: clip });
+    const data = file.data as Uint8Array;
+    const jsonLen = new DataView(data.buffer, data.byteOffset).getUint32(12, true);
+    const json = JSON.parse(utf8Decode(data.subarray(20, 20 + jsonLen)));
+    expect(json.animations).toBeUndefined();
+    expect(json.nodes).toHaveLength(1);
+    expect(json.nodes[0].translation).toBeUndefined();
+  });
+
+  it("locked objects do not move in exported animation; mirror copies follow their source", () => {
+    const { doc, id, clip } = animDoc();
+    run(doc, { type: "object.transform", id, position: [2, 0, 0] });
+    const { id: mirrorId } = run(doc, { type: "object.mirror", id, axis: "x", live: true })!;
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 0, value: [2, 0, 0] });
+    run(doc, { type: "anim.setKey", clipId: clip, objectId: id, channel: "position", time: 2, value: [6, 0, 0] });
+    const parse = (data: Uint8Array) => {
+      const len = new DataView(data.buffer, data.byteOffset).getUint32(12, true);
+      return JSON.parse(utf8Decode(data.subarray(20, 20 + len)));
+    };
+    const json = parse(doc.exportAs("glb", { clipId: clip })[0].data as Uint8Array);
+    expect(json.animations[0].channels).toHaveLength(2); // source + mirror copy
+    doc.previewPose(clip, 2);
+    expect(doc.objects.get(id)!.position[0]).toBeCloseTo(6);
+    expect(doc.objects.get(mirrorId)!.position[0]).toBeCloseTo(-6);
+    run(doc, { type: "object.setLocked", id, locked: true });
+    const locked = parse(doc.exportAs("glb", { clipId: clip })[0].data as Uint8Array);
+    expect(locked.animations).toBeUndefined();
+  });
+
+  it("boolean of two objects sharing one textured material keeps the textured variant", () => {
+    const doc = new FacetDocument();
+    const a = run(doc, { type: "object.add", primitive: "cube", size: 2, position: [0, 0, 0] })!.id as string;
+    const b = run(doc, { type: "object.add", primitive: "cube", size: 2, position: [1, 0, 0] })!.id as string;
+    run(doc, { type: "texture.create", width: 8, height: 8, checker: true });
+    run(doc, { type: "material.create", name: "Skin" });
+    run(doc, { type: "material.setTexture", materialId: "m1", textureId: "t1" });
+    run(doc, { type: "material.assign", objectId: a, materialId: "m1" });
+    run(doc, { type: "material.assign", objectId: b, materialId: "m1" });
+    run(doc, { type: "object.boolean", id: a, otherId: b, op: "union" });
+    const files = doc.exportAs("rbxm", { rbxm: { texturePng: true } });
+    expect(files.some((f) => f.name.endsWith("-texture.png"))).toBe(true);
+  });
+
+  it("exportAs can preserve material-less slots exactly (menu path)", () => {
+    const { doc } = cubeDoc();
+    const preserved = doc.exportAs("rbxm", { defaultMaterial: false });
+    const part = readRbxm(preserved[0].data as Uint8Array).instances.find((i) => i.className === "MeshPart");
+    expect(part?.props.Color3uint8).toEqual([163, 163, 163]); // 0.64 fallback, as before 1.3.1
+    const filled = doc.exportAs("rbxm");
+    const filledPart = readRbxm(filled[0].data as Uint8Array).instances.find((i) => i.className === "MeshPart");
+    expect(filledPart?.props.Color3uint8).toEqual([204, 204, 204]); // DEFAULT_MATERIAL 0.8 (MCP path)
+  });
+
+  it("exportAs forwards rbxm studsPerUnit and modelName", () => {
+    const { doc } = cubeDoc();
+    const files = doc.exportAs("rbxm", { rbxm: { mode: "meshpart", studsPerUnit: 2, modelName: "My Model" } });
+    const { instances } = readRbxm(files[0].data as Uint8Array);
+    const model = instances.find((i) => i.className === "Model");
+    expect(model?.props.Name).toBe("My Model");
+    const part = instances.find((i) => i.className === "MeshPart");
+    // cube size 2 at 2 studs/unit => Size 4
+    for (const v of part?.props.Size as number[]) expect(v).toBeCloseTo(4);
+  });
 });
